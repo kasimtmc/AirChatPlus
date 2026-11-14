@@ -56,6 +56,8 @@ dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.compose)
     implementation(libs.androidx.lifecycle.viewmodel.compose)
+    // The mailbox connection's WebSocket (protocol §14.6); Android has no client of its own.
+    implementation(libs.okhttp)
     // UniFFI's Kotlin bindings call into the Rust library through JNA.
     implementation(libs.jna) {
         artifact { type = "aar" }

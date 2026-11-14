@@ -1,0 +1,291 @@
+package com.plyg.airchatplus.ui
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.plyg.airchatplus.Phase
+import com.plyg.airchatplus.R
+import com.plyg.airchatplus.core.minPasswordChars
+import com.plyg.airchatplus.core.minPinLength
+
+@Composable
+fun AppScreen(model: AppViewModel = viewModel()) {
+    val core by model.coreState.collectAsStateWithLifecycle()
+    val ui by model.state.collectAsStateWithLifecycle()
+    when {
+        core.phase == Phase.NoPin || core.phase == Phase.Locked -> Page { PinScreen(core.phase == Phase.NoPin, ui, model) }
+        core.phase == Phase.SignedOut -> Page { AccountScreen(ui, model) }
+        ui.chat != null -> ChatScreen(core.contacts.firstOrNull { it.id == ui.chat }?.address.orEmpty(), ui, model)
+        else -> Page { HomeScreen(core, ui, model) }
+    }
+}
+
+@Composable
+private fun Page(content: @Composable ColumnScope.() -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .safeDrawingPadding()
+            .imePadding()
+            .verticalScroll(rememberScrollState())
+            .padding(24.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        content = content,
+    )
+}
+
+@Composable
+private fun Status(ui: UiState) {
+    if (ui.busy) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+            Text(stringResource(R.string.working))
+        }
+    }
+    ui.error?.let { error ->
+        val text = if (error.arg != null) stringResource(error.id, error.arg) else stringResource(error.id)
+        Text(text, color = MaterialTheme.colorScheme.error)
+    }
+}
+
+@Composable
+private fun PinScreen(creating: Boolean, ui: UiState, model: AppViewModel) {
+    // Never in saved state, which the system may write to disk.
+    var pin by remember { mutableStateOf("") }
+    var again by remember { mutableStateOf("") }
+    Text(stringResource(R.string.app_name), style = MaterialTheme.typography.headlineMedium)
+    Text(stringResource(if (creating) R.string.pin_create else R.string.pin_unlock))
+    SecretField(pin, { pin = it }, stringResource(R.string.pin), KeyboardType.NumberPassword)
+    if (creating) {
+        SecretField(again, { again = it }, stringResource(R.string.pin_again), KeyboardType.NumberPassword)
+        Text(stringResource(R.string.pin_hint, minPinLength().toInt()), style = MaterialTheme.typography.bodySmall)
+    }
+    Button(
+        onClick = {
+            if (creating) model.createPin(pin, again) else model.unlock(pin)
+            pin = ""
+            again = ""
+        },
+        enabled = !ui.busy,
+        modifier = Modifier.fillMaxWidth(),
+    ) { Text(stringResource(if (creating) R.string.pin_set else R.string.unlock)) }
+    Status(ui)
+}
+
+@Composable
+private fun AccountScreen(ui: UiState, model: AppViewModel) {
+    var registering by rememberSaveable { mutableStateOf(true) }
+    var name by rememberSaveable { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    var again by remember { mutableStateOf("") }
+    Text(stringResource(R.string.app_name), style = MaterialTheme.typography.headlineMedium)
+    OutlinedTextField(
+        value = name,
+        onValueChange = { name = it },
+        label = { Text(stringResource(R.string.name)) },
+        supportingText = if (registering) ({ Text(stringResource(R.string.name_hint)) }) else null,
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(
+            capitalization = KeyboardCapitalization.None,
+            autoCorrectEnabled = false,
+            keyboardType = KeyboardType.Ascii,
+        ),
+        modifier = Modifier.fillMaxWidth(),
+    )
+    SecretField(password, { password = it }, stringResource(R.string.password))
+    if (registering) {
+        SecretField(again, { again = it }, stringResource(R.string.password_again))
+        Text(stringResource(R.string.password_hint, minPasswordChars().toInt()), style = MaterialTheme.typography.bodySmall)
+    }
+    Button(
+        onClick = {
+            if (registering) model.register(name, password, again) else model.signIn(name, password)
+            password = ""
+            again = ""
+        },
+        enabled = !ui.busy,
+        modifier = Modifier.fillMaxWidth(),
+    ) { Text(stringResource(if (registering) R.string.register else R.string.sign_in)) }
+    TextButton(onClick = { registering = !registering }, enabled = !ui.busy) {
+        Text(stringResource(if (registering) R.string.have_account else R.string.no_account))
+    }
+    Status(ui)
+}
+
+@Composable
+private fun HomeScreen(core: com.plyg.airchatplus.CoreState, ui: UiState, model: AppViewModel) {
+    var adding by rememberSaveable { mutableStateOf("") }
+    Text(core.address.orEmpty(), style = MaterialTheme.typography.titleLarge)
+    Text(
+        stringResource(if (core.connected) R.string.connected else R.string.connecting),
+        style = MaterialTheme.typography.bodySmall,
+    )
+    if (ui.replaced) Text(stringResource(R.string.replaced))
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedButton(onClick = model::lock, enabled = !ui.busy) { Text(stringResource(R.string.lock)) }
+        OutlinedButton(onClick = model::signOut, enabled = !ui.busy) { Text(stringResource(R.string.sign_out)) }
+    }
+    HorizontalDivider()
+    OutlinedTextField(
+        value = adding,
+        onValueChange = { adding = it },
+        label = { Text(stringResource(R.string.add_contact)) },
+        supportingText = { Text(stringResource(R.string.add_contact_hint)) },
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Ascii),
+        modifier = Modifier.fillMaxWidth(),
+    )
+    Button(
+        onClick = {
+            model.addContact(adding)
+            adding = ""
+        },
+        enabled = !ui.busy && adding.isNotBlank(),
+    ) { Text(stringResource(R.string.send_request)) }
+    Status(ui)
+    if (core.requests.isNotEmpty()) {
+        Text(stringResource(R.string.requests), style = MaterialTheme.typography.titleMedium)
+        core.requests.forEach { request ->
+            Text(stringResource(R.string.request_from, request.address))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { model.accept(request.id) }, enabled = !ui.busy) { Text(stringResource(R.string.accept)) }
+                OutlinedButton(onClick = { model.decline(request.id) }, enabled = !ui.busy) {
+                    Text(stringResource(R.string.decline))
+                }
+            }
+        }
+        HorizontalDivider()
+    }
+    Text(stringResource(R.string.contacts), style = MaterialTheme.typography.titleMedium)
+    if (core.contacts.isEmpty()) Text(stringResource(R.string.no_contacts), style = MaterialTheme.typography.bodySmall)
+    core.contacts.forEach { contact ->
+        Text(
+            contact.address,
+            style = MaterialTheme.typography.bodyLarge,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { model.openChat(contact.id) }
+                .padding(vertical = 12.dp),
+        )
+    }
+}
+
+@Composable
+private fun ChatScreen(address: String, ui: UiState, model: AppViewModel) {
+    BackHandler(onBack = model::closeChat)
+    var text by remember { mutableStateOf("") }
+    val list = rememberLazyListState()
+    LaunchedEffect(ui.messages.size) {
+        if (ui.messages.isNotEmpty()) list.animateScrollToItem(ui.messages.size - 1)
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .safeDrawingPadding()
+            .imePadding()
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = model::closeChat) { Text(stringResource(R.string.back)) }
+            Text(address, style = MaterialTheme.typography.titleMedium)
+        }
+        LazyColumn(state = list, modifier = Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            items(ui.messages, key = { it.id }) { message ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = if (message.outgoing) Arrangement.End else Arrangement.Start,
+                ) {
+                    Surface(
+                        shape = MaterialTheme.shapes.medium,
+                        color = if (message.outgoing) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                    ) {
+                        Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                            Text(message.text)
+                            if (message.outgoing) {
+                                Text(
+                                    stringResource(if (message.delivered) R.string.delivered else R.string.sending),
+                                    style = MaterialTheme.typography.labelSmall,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Status(ui)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(
+                value = text,
+                onValueChange = { text = it },
+                placeholder = { Text(stringResource(R.string.message)) },
+                modifier = Modifier.weight(1f),
+            )
+            Button(
+                onClick = {
+                    model.send(text)
+                    text = ""
+                },
+                enabled = !ui.busy && text.isNotBlank(),
+            ) { Text(stringResource(R.string.send)) }
+        }
+    }
+}
+
+@Composable
+private fun SecretField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    label: String,
+    keyboardType: KeyboardType = KeyboardType.Password,
+) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        label = { Text(label) },
+        singleLine = true,
+        visualTransformation = PasswordVisualTransformation(),
+        keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = keyboardType),
+        modifier = Modifier.fillMaxWidth(),
+    )
+}

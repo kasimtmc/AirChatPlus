@@ -1,16 +1,21 @@
 //! UniFFI interface of the AirChat+ core.
 //!
 //! Keep this layer thin: type conversions only, no protocol logic. Secrets that cross the boundary
-//! (the password, the identity seed, the session token) are wiped on the Rust side once used; the
-//! platform must wipe its own copies.
+//! (the PIN, the password) are wiped on the Rust side once used; the platform must wipe its own
+//! copies. Calls that reach the server block: make them off the main thread.
 
-use std::sync::Arc;
-
-use airchat_protocol::{
-    crypto::{CryptoError, SecretBytes},
-    identity::Identity,
+use std::{
+    path::Path,
+    sync::{Arc, Mutex, MutexGuard},
 };
-use airchatplus_core::account::{self, ClientError, Session, Unreachable};
+
+use airchat_protocol::crypto::pin::PinParams;
+use airchat_storage::VaultError;
+use airchatplus_core::{
+    account::{self, ClientError, Unreachable},
+    device::{self, Device, DeviceError},
+    mailbox::{self, Event},
+};
 use zeroize::Zeroizing;
 
 uniffi::setup_scaffolding!();
@@ -43,7 +48,31 @@ impl account::Transport for Carrier {
 }
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
-pub enum AccountError {
+pub enum CoreError {
+    #[error("this device already has its storage")]
+    AlreadyExists,
+    #[error("this device has no storage yet")]
+    NoStorage,
+    #[error("the PIN is too short")]
+    PinTooShort,
+    #[error("wrong PIN")]
+    WrongPin,
+    #[error("the PIN record is corrupted")]
+    CorruptRecord,
+    #[error("already signed in")]
+    SignedIn,
+    #[error("not signed in")]
+    NotSignedIn,
+    #[error("not a valid address")]
+    InvalidAddress,
+    #[error("contacts on other servers are not supported yet")]
+    OtherServer,
+    #[error("already a contact")]
+    AlreadyContact,
+    #[error("no such account, contact or request")]
+    NoSuch,
+    #[error("a message must have 1 to 8192 bytes")]
+    InvalidMessage,
     #[error("not a valid name")]
     InvalidName,
     #[error("not a valid server name")]
@@ -64,13 +93,11 @@ pub enum AccountError {
     Unreachable,
     #[error("the server and this device do not understand each other")]
     Protocol,
-    #[error("a cryptographic operation failed")]
-    Crypto,
-    #[error("the stored session is corrupted")]
-    CorruptSession,
+    #[error("storage failed")]
+    Storage,
 }
 
-impl From<ClientError> for AccountError {
+impl From<ClientError> for CoreError {
     fn from(error: ClientError) -> Self {
         match error {
             ClientError::InvalidName => Self::InvalidName,
@@ -85,60 +112,116 @@ impl From<ClientError> for AccountError {
             ClientError::Refused => Self::Refused,
             ClientError::Unreachable => Self::Unreachable,
             ClientError::Protocol => Self::Protocol,
-            ClientError::Crypto(_) => Self::Crypto,
+            ClientError::Crypto(_) => Self::Storage,
         }
     }
 }
 
-impl From<CryptoError> for AccountError {
-    fn from(_: CryptoError) -> Self {
-        Self::CorruptSession
-    }
-}
-
-/// A signed-in account as the platform stores it, encrypted: `seed` is the identity's private key.
-#[derive(uniffi::Record)]
-pub struct StoredSession {
-    pub server: String,
-    pub name: String,
-    pub seed: Vec<u8>,
-    pub token: Vec<u8>,
-}
-
-impl From<Session> for StoredSession {
-    fn from(session: Session) -> Self {
-        Self {
-            server: session.server,
-            name: session.name,
-            seed: session.identity.seed().expose().to_vec(),
-            token: session.token.expose().to_vec(),
+impl From<DeviceError> for CoreError {
+    fn from(error: DeviceError) -> Self {
+        match error {
+            DeviceError::AlreadyExists => Self::AlreadyExists,
+            DeviceError::NotFound => Self::NoStorage,
+            DeviceError::PinTooShort => Self::PinTooShort,
+            DeviceError::SignedIn => Self::SignedIn,
+            DeviceError::NotSignedIn => Self::NotSignedIn,
+            DeviceError::InvalidAddress => Self::InvalidAddress,
+            DeviceError::OtherServer => Self::OtherServer,
+            DeviceError::AlreadyContact => Self::AlreadyContact,
+            DeviceError::NoSuch => Self::NoSuch,
+            DeviceError::InvalidMessage => Self::InvalidMessage,
+            DeviceError::Vault(VaultError::WrongCredential) => Self::WrongPin,
+            DeviceError::Vault(_) => Self::CorruptRecord,
+            DeviceError::Storage(_) => Self::Storage,
+            DeviceError::Client(error) => error.into(),
         }
     }
 }
 
-impl TryFrom<StoredSession> for Session {
-    type Error = AccountError;
+/// Something the user should see.
+#[derive(uniffi::Enum)]
+pub enum CoreEvent {
+    RequestReceived {
+        request: i64,
+        address: String,
+    },
+    ContactAdded {
+        contact: i64,
+        address: String,
+    },
+    MessageReceived {
+        contact: i64,
+        message: i64,
+    },
+    MessageDelivered {
+        contact: i64,
+        message: i64,
+    },
+    /// Signed in elsewhere or out: sign out here.
+    SessionEnded,
+}
 
-    fn try_from(stored: StoredSession) -> Result<Self, AccountError> {
-        let seed = Zeroizing::new(stored.seed);
-        let token = Zeroizing::new(stored.token);
-        Ok(Self {
-            server: stored.server,
-            name: stored.name,
-            identity: Identity::from_seed(SecretBytes::from_slice(&seed)?),
-            token: SecretBytes::from_slice(&token)?,
-        })
+impl From<Event> for CoreEvent {
+    fn from(event: Event) -> Self {
+        match event {
+            Event::RequestReceived { request, address } => Self::RequestReceived { request, address },
+            Event::ContactAdded { contact, address } => Self::ContactAdded { contact, address },
+            Event::MessageReceived { contact, message } => Self::MessageReceived { contact, message },
+            Event::MessageDelivered { contact, message } => Self::MessageDelivered { contact, message },
+            Event::SessionEnded => Self::SessionEnded,
+        }
     }
 }
 
+/// What a mailbox frame leads to: a frame to send back, events, and whether to close.
 #[derive(uniffi::Record)]
-pub struct SignedIn {
-    pub session: StoredSession,
-    /// The account had another key, which this sign in replaced, signing out any other device.
-    pub replaced: bool,
+pub struct FrameResult {
+    pub reply: Option<Vec<u8>>,
+    pub events: Vec<CoreEvent>,
+    pub close: bool,
 }
 
-/// The shortest password, in characters, so the UI can check before calling in.
+#[derive(uniffi::Record)]
+pub struct ContactRecord {
+    pub id: i64,
+    pub address: String,
+    pub added_at: i64,
+}
+
+#[derive(uniffi::Record)]
+pub struct RequestRecord {
+    pub id: i64,
+    pub address: String,
+    pub received_at: i64,
+}
+
+#[derive(uniffi::Record)]
+pub struct MessageRecord {
+    pub id: i64,
+    pub contact: i64,
+    pub outgoing: bool,
+    pub text: String,
+    pub sent_at: i64,
+    pub stored_at: i64,
+    pub delivered: bool,
+}
+
+/// The device's storage, open; everything goes through it.
+#[derive(uniffi::Object)]
+pub struct CoreDevice(Mutex<Device>);
+
+#[derive(uniffi::Record)]
+pub struct NewDevice {
+    pub device: Arc<CoreDevice>,
+    /// To be kept by the platform, wrapped by its secure hardware.
+    pub pin_record: Vec<u8>,
+}
+
+#[uniffi::export]
+pub fn min_pin_length() -> u32 {
+    device::MIN_PIN_LEN as u32
+}
+
 #[uniffi::export]
 pub fn min_password_chars() -> u32 {
     account::MIN_PASSWORD_CHARS as u32
@@ -146,41 +229,152 @@ pub fn min_password_chars() -> u32 {
 
 /// The name as the server knows it (trimmed, lowercased), or `InvalidName`.
 #[uniffi::export]
-pub fn normalize_name(typed: String) -> Result<String, AccountError> {
+pub fn normalize_name(typed: String) -> Result<String, CoreError> {
     Ok(account::normalize_name(&typed)?)
 }
 
-/// Creates the account `name@server` and signs in. Slow (key derivation) and blocking: call it off
-/// the main thread.
 #[uniffi::export]
-pub fn register(
-    transport: Arc<dyn Transport>,
-    server: String,
-    name: String,
-    password: String,
-) -> Result<StoredSession, AccountError> {
-    let password = Zeroizing::new(password);
-    Ok(account::register(&Carrier(transport), &server, &name, &password)?.into())
+pub fn device_exists(dir: String) -> bool {
+    Device::exists(Path::new(&dir))
 }
 
-/// Signs in to `name@server` with a new identity. Slow and blocking, as [`register`].
+/// Makes this device's encrypted storage in `dir`, locked by `pin`. Slow (key derivation).
 #[uniffi::export]
-pub fn sign_in(
-    transport: Arc<dyn Transport>,
-    server: String,
-    name: String,
-    password: String,
-) -> Result<SignedIn, AccountError> {
-    let password = Zeroizing::new(password);
-    let signed_in = account::sign_in(&Carrier(transport), &server, &name, &password)?;
-    Ok(SignedIn {
-        session: signed_in.session.into(),
-        replaced: signed_in.replaced,
+pub fn create_device(dir: String, pin: String) -> Result<NewDevice, CoreError> {
+    let pin = Zeroizing::new(pin);
+    let (device, pin_record) = Device::create(Path::new(&dir), pin.as_bytes(), PinParams::DEFAULT)?;
+    Ok(NewDevice {
+        device: Arc::new(CoreDevice(Mutex::new(device))),
+        pin_record,
     })
 }
 
-/// Ends the session at the server. Blocking.
+/// Opens this device's storage with the PIN. Slow (key derivation).
 #[uniffi::export]
-pub fn sign_out(transport: Arc<dyn Transport>, session: StoredSession) -> Result<(), AccountError> {
-    Ok(Session::try_from(session)?.sign_out(&Carrier(transport))?)
+pub fn unlock_device(dir: String, pin_record: Vec<u8>, pin: String) -> Result<Arc<CoreDevice>, CoreError> {
+    let pin = Zeroizing::new(pin);
+    let device = Device::unlock(Path::new(&dir), &pin_record, pin.as_bytes())?;
+    Ok(Arc::new(CoreDevice(Mutex::new(device))))
+}
+
+#[uniffi::export]
+impl CoreDevice {
+    /// `name@server` while signed in.
+    pub fn address(&self) -> Option<String> {
+        self.lock().address()
+    }
+
+    /// Creates the account and signs in. Slow and blocking.
+    pub fn register(
+        &self,
+        transport: Arc<dyn Transport>,
+        server: String,
+        name: String,
+        password: String,
+    ) -> Result<(), CoreError> {
+        let password = Zeroizing::new(password);
+        Ok(self.lock().register(&Carrier(transport), &server, &name, &password)?)
+    }
+
+    /// Signs in with a new identity; true if another device was signed out. Slow and blocking.
+    pub fn sign_in(
+        &self,
+        transport: Arc<dyn Transport>,
+        server: String,
+        name: String,
+        password: String,
+    ) -> Result<bool, CoreError> {
+        let password = Zeroizing::new(password);
+        Ok(self.lock().sign_in(&Carrier(transport), &server, &name, &password)?)
+    }
+
+    /// Forgets the account here (contacts and messages too) and ends its session.
+    pub fn sign_out(&self, transport: Arc<dyn Transport>) -> Result<(), CoreError> {
+        Ok(self.lock().sign_out(&Carrier(transport))?)
+    }
+
+    /// Publishes keys not published yet; run when the server is reachable again.
+    pub fn publish(&self, transport: Arc<dyn Transport>) -> Result<(), CoreError> {
+        Ok(self.lock().publish(&Carrier(transport))?)
+    }
+
+    pub fn add_contact(&self, transport: Arc<dyn Transport>, address: String) -> Result<(), CoreError> {
+        Ok(self.lock().add_contact(&Carrier(transport), &address)?)
+    }
+
+    /// One frame of the mailbox connection, as received.
+    pub fn on_frame(&self, transport: Arc<dyn Transport>, frame: Vec<u8>) -> Result<FrameResult, CoreError> {
+        let outcome = self.lock().on_frame(&Carrier(transport), &frame)?;
+        Ok(FrameResult {
+            reply: outcome.reply,
+            events: outcome.events.into_iter().map(CoreEvent::from).collect(),
+            close: outcome.close,
+        })
+    }
+
+    pub fn accept_request(&self, transport: Arc<dyn Transport>, request: i64) -> Result<i64, CoreError> {
+        Ok(self.lock().accept_request(&Carrier(transport), request)?)
+    }
+
+    pub fn decline_request(&self, request: i64) -> Result<(), CoreError> {
+        Ok(self.lock().decline_request(request)?)
+    }
+
+    pub fn send_text(&self, transport: Arc<dyn Transport>, contact: i64, text: String) -> Result<i64, CoreError> {
+        Ok(self.lock().send_text(&Carrier(transport), contact, &text)?)
+    }
+
+    /// Sends what waits: run when the server is reachable again.
+    pub fn flush(&self, transport: Arc<dyn Transport>) -> Result<(), CoreError> {
+        Ok(self.lock().flush(&Carrier(transport))?)
+    }
+
+    pub fn contacts(&self) -> Result<Vec<ContactRecord>, CoreError> {
+        Ok(self
+            .lock()
+            .contacts()?
+            .into_iter()
+            .map(|c| ContactRecord {
+                id: c.id,
+                address: c.address,
+                added_at: c.added_at,
+            })
+            .collect())
+    }
+
+    pub fn requests(&self) -> Result<Vec<RequestRecord>, CoreError> {
+        Ok(self
+            .lock()
+            .requests()?
+            .into_iter()
+            .map(|r| RequestRecord {
+                id: r.id,
+                address: r.address,
+                received_at: r.received_at,
+            })
+            .collect())
+    }
+
+    pub fn messages(&self, contact: i64) -> Result<Vec<MessageRecord>, CoreError> {
+        Ok(self
+            .lock()
+            .messages(contact)?
+            .into_iter()
+            .map(|m: mailbox::Message| MessageRecord {
+                id: m.id,
+                contact: m.contact,
+                outgoing: m.outgoing,
+                text: m.text,
+                sent_at: m.sent_at,
+                stored_at: m.stored_at,
+                delivered: m.delivered,
+            })
+            .collect())
+    }
+}
+
+impl CoreDevice {
+    fn lock(&self) -> MutexGuard<'_, Device> {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 }

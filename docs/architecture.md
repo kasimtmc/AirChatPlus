@@ -147,8 +147,16 @@ transport the platform provides), its UniFFI interface (`airchatplus-ffi`) and a
 (`app/`: register and sign-in screens, the identity seed and session token sealed with an Android
 Keystore key) work against each other. Gate tests passing: the password never leaves the device;
 unknown and known names get one answer shape; limits hold; the server's database holds only §3.
-`airchat-protocol` is pinned to `v0.2.0`; CI checks format, clippy, tests, dependencies (cargo-deny)
+`airchat-protocol` was pinned to `v0.2.0` (now `v0.3.0`); CI checks format, clippy, tests, dependencies (cargo-deny)
 and the app's build and lint.
+
+Stage 2, in progress: protocol §14 (mail, with a Tamarin model) is in `airchat-protocol` v0.3.0; the
+storage layer is shared with AirChat as `airchat-storage`; the server keeps static keys, delivery
+key hashes and waiting mail, and serves the mailbox WebSocket; the client keeps everything in
+SQLCipher behind the app PIN, adds contacts by request, and exchanges texts sealed to one-time
+prekeys; the Android app (PIN lock, contacts, requests, chat, a foreground service for the
+connection) talks to a contact end to end. Still to do: static key renewal, blocking, and the
+remaining stage-2 gate items (long fuzzing of the new parsers).
 
 ## 6. Open questions (decided in the stage named)
 

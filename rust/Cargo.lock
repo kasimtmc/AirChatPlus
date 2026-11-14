@@ -62,6 +62,7 @@ name = "airchatplus-ffi"
 version = "0.1.0"
 dependencies = [
  "airchat-protocol",
+ "airchat-storage",
  "airchatplus-core",
  "thiserror",
  "uniffi",

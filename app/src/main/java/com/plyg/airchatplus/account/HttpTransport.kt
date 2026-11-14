@@ -45,7 +45,7 @@ class HttpTransport(private val url: URL) : Transport {
 
     private companion object {
         const val TIMEOUT_MS = 20_000
-        /** Account answers are a few dozen bytes (protocol §13). */
-        const val MAX_ANSWER = 1024
+        /** The longest answer is a lookup's, with a static key: 1318 bytes (protocol §14.1). */
+        const val MAX_ANSWER = 4096
     }
 }
