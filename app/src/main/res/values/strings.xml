@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AirChat+</string>
+    <string name="register">Create account</string>
+    <string name="sign_in">Sign in</string>
+    <string name="sign_out">Sign out</string>
+    <string name="name">Username</string>
+    <string name="password">Password</string>
+    <string name="password_again">Password again</string>
+    <string name="name_hint">3–32 characters: a–z, 0–9, dot and underscore</string>
+    <string name="password_hint">At least %1$d characters. It cannot be recovered: nobody, not even the server, can reset it.</string>
+    <string name="have_account">I have an account</string>
+    <string name="no_account">I have no account yet</string>
+    <string name="working">Deriving the key…</string>
+    <string name="signed_in_as">Signed in as</string>
+    <string name="replaced">This device signed in with a new key; any other device on the account was signed out. Contacts will see that your key changed.</string>
+    <string name="error_invalid_name">Not a valid username.</string>
+    <string name="error_password_short">The password has fewer than %1$d characters.</string>
+    <string name="error_passwords_differ">The passwords differ.</string>
+    <string name="error_name_taken">That username is taken.</string>
+    <string name="error_wrong_credentials">Wrong username or password.</string>
+    <string name="error_too_many_attempts">Too many attempts. Try again in %1$d s.</string>
+    <string name="error_unreachable">The server could not be reached.</string>
+    <string name="error_other">Something went wrong. Try again.</string>
+</resources>

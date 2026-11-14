@@ -1,0 +1,18 @@
+[package]
+name = "airchatplus-core"
+description = "The AirChat+ client core: accounts now; later storage, contacts, sending and receiving. No I/O of its own."
+version.workspace = true
+edition.workspace = true
+license = "GPL-3.0-or-later"
+publish.workspace = true
+
+[dependencies]
+airchat-protocol.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+# Passwords are derived from in Unicode NFC (protocol §13.2).
+unicode-normalization = "0.1.26"
+
+[dev-dependencies]
+# The real server, in process, for the gate tests.
+airchatplus-server = { path = "../airchatplus-server" }

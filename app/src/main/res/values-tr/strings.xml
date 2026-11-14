@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="register">Hesap oluştur</string>
+    <string name="sign_in">Giriş yap</string>
+    <string name="sign_out">Çıkış yap</string>
+    <string name="name">Kullanıcı adı</string>
+    <string name="password">Parola</string>
+    <string name="password_again">Parola (tekrar)</string>
+    <string name="name_hint">3–32 karakter: a–z, 0–9, nokta ve alt çizgi</string>
+    <string name="password_hint">En az %1$d karakter. Kurtarılamaz: kimse, sunucu bile, sıfırlayamaz.</string>
+    <string name="have_account">Hesabım var</string>
+    <string name="no_account">Henüz hesabım yok</string>
+    <string name="working">Anahtar türetiliyor…</string>
+    <string name="signed_in_as">Giriş yapılan hesap</string>
+    <string name="replaced">Bu cihaz yeni bir anahtarla giriş yaptı; hesaptaki başka bir cihaz varsa çıkış yaptırıldı. Kişileriniz anahtarınızın değiştiğini görecek.</string>
+    <string name="error_invalid_name">Geçerli bir kullanıcı adı değil.</string>
+    <string name="error_password_short">Parola %1$d karakterden kısa.</string>
+    <string name="error_passwords_differ">Parolalar aynı değil.</string>
+    <string name="error_name_taken">Bu kullanıcı adı alınmış.</string>
+    <string name="error_wrong_credentials">Kullanıcı adı veya parola yanlış.</string>
+    <string name="error_too_many_attempts">Çok fazla deneme. %1$d sn sonra yeniden deneyin.</string>
+    <string name="error_unreachable">Sunucuya ulaşılamadı.</string>
+    <string name="error_other">Bir şeyler ters gitti. Yeniden deneyin.</string>
+</resources>

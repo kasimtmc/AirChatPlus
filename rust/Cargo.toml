@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["airchatplus-server"]
+members = ["airchatplus-core", "airchatplus-ffi", "airchatplus-server", "uniffi-bindgen"]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,8 +11,17 @@ publish = false
 # The AirChat protocol, accounts included (§13). A local checkout while §13 is unreleased; pinned to
 # a tag of kasimtmc/airchat-protocol once one carries it.
 airchat-protocol = { path = "../../airchat-protocol" }
+airchatplus-core = { path = "airchatplus-core" }
 thiserror = "2.0.21"
+uniffi = "0.32.2"
+zeroize = { version = "1.9.1", features = ["derive"] }
 
 # Key derivation is unusably slow unoptimised; optimise it even in debug builds.
 [profile.dev.package.argon2]
 opt-level = 3
+
+[profile.release]
+lto = true
+codegen-units = 1
+# Symbols are kept here on purpose: uniffi-bindgen reads its metadata from the built library.
+# The Android Gradle plugin strips the libraries when packaging the APK.

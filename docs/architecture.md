@@ -139,12 +139,23 @@ changed (V-3).
 | 4 | Federation: domains, discovery, cross-server delivery, key transparency | A federation threat model and a formal model of key transparency; a test where a server lies about a key and the client notices. **If not passed: one official server (F-5).** |
 | 5 | Hardening: long fuzzing, independent audit, reproducible builds, optional Tor, multi-device | The audit |
 
+**Progress.** Stage 1, in progress: protocol §13 (accounts) is in `airchat-protocol`; the server
+(`airchatplus-server`), the client core (`airchatplus-core`: register, sign in, sign out over a
+transport the platform provides), its UniFFI interface (`airchatplus-ffi`) and a minimal Android app
+(`app/`: register and sign-in screens, the identity seed and session token sealed with an Android
+Keystore key) work against each other. Gate tests passing: the password never leaves the device;
+unknown and known names get one answer shape; limits hold; the server's database holds only §3.
+Still to do: CI and dependency checks, and pinning `airchat-protocol` to a tag.
+
 ## 6. Open questions (decided in the stage named)
 
-1. Shared core crate with AirChat, or a copy (stage 1).
-2. Argon2id parameters on phones (memory, time) against sign-in delay (stage 1).
+1. Shared core crate with AirChat, or a copy (stage 1). *Decided:* the client starts from scratch in
+   stage 1; stage 2 moves AirChat's storage layer into a crate both use.
+2. Argon2id parameters on phones (memory, time) against sign-in delay (stage 1). *For now:* the least
+   protocol §13.2 allows (64 MiB, 3 passes, 1 lane), as AirChat's PIN.
 3. Delivery proofs: one key per account shared with all contacts, renewed on blocking, or per-contact
    proofs that do not reveal the number of contacts (stage 2; threat model §7.4).
-4. Username rules and the quarantine after deletion (stage 1).
+4. Username rules and the quarantine after deletion (stage 1). *Decided:* protocol §13.1; a deleted
+   account's name stays taken for 30 days (§13.4).
 5. Key transparency: log structure, witnesses, what the client shows on a mismatch (stage 4).
 6. The persistent connection's battery cost, and a power-saving mode (stage 2).
