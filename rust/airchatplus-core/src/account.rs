@@ -44,6 +44,9 @@ pub enum ClientError {
     TooManyAttempts { retry_after: u32 },
     #[error("the session is no longer valid")]
     SessionRefused,
+    /// No such account, a wrong delivery key, or too much waiting (§14).
+    #[error("the server refused")]
+    Refused,
     #[error("the server could not be reached")]
     Unreachable,
     #[error("the server and this device do not understand each other")]
@@ -160,10 +163,15 @@ pub fn sign_in(
 impl Session {
     /// Ends this session at the server.
     pub fn sign_out(&self, transport: &dyn Transport) -> Result<(), ClientError> {
+        self.act(transport, Action::SignOut)
+    }
+
+    /// One request on this session (§13.6): a fresh challenge, then the signed request.
+    pub fn act(&self, transport: &dyn Transport, action: Action) -> Result<(), ClientError> {
         let Answer::Challenge { nonce } = exchange(transport, &Request::ChallengeRequest)? else {
             return Err(ClientError::Protocol);
         };
-        let request = Authorized::new(&self.identity, &self.server, self.token.clone(), nonce, Action::SignOut)?;
+        let request = Authorized::new(&self.identity, &self.server, self.token.clone(), nonce, action)?;
         match exchange(transport, &Request::Authorized(request))? {
             Answer::Done => Ok(()),
             _ => Err(ClientError::Protocol),
@@ -194,7 +202,7 @@ fn derive(
 }
 
 /// Sends one request and returns the answer, or the server's refusal as an error.
-fn exchange(transport: &dyn Transport, request: &Request) -> Result<Answer, ClientError> {
+pub(crate) fn exchange(transport: &dyn Transport, request: &Request) -> Result<Answer, ClientError> {
     // Requests may carry an auth key or a token: wipe the bytes once sent.
     let bytes = Zeroizing::new(request.encode());
     let answer = Zeroizing::new(
@@ -209,10 +217,8 @@ fn exchange(transport: &dyn Transport, request: &Request) -> Result<Answer, Clie
             Failure::TooManyAttempts => ClientError::TooManyAttempts { retry_after },
             Failure::InvalidName => ClientError::InvalidName,
             Failure::SessionRefused => ClientError::SessionRefused,
-            // Refused (§14) answers mail requests only, which this module does not make.
-            Failure::Malformed | Failure::ChallengeExpired | Failure::ParamsRefused | Failure::Refused => {
-                ClientError::Protocol
-            }
+            Failure::Refused => ClientError::Refused,
+            Failure::Malformed | Failure::ChallengeExpired | Failure::ParamsRefused => ClientError::Protocol,
         }),
         answer => Ok(answer),
     }
@@ -221,54 +227,14 @@ fn exchange(transport: &dyn Transport, request: &Request) -> Result<Answer, Clie
 #[cfg(test)]
 mod tests {
     use std::{
-        cell::{Cell, RefCell},
         net::{IpAddr, Ipv4Addr},
         time::Instant,
     };
 
     use airchat_protocol::crypto::pin::{self, PinParams};
-    use airchatplus_server::{service::Service, store::Store};
 
     use super::*;
-
-    const SERVER: &str = "chat.example.org";
-    const PASSWORD: &str = "correct horse battery staple";
-
-    /// The real server, in process, recording every request it gets.
-    struct Server {
-        service: RefCell<Service>,
-        sent: RefCell<Vec<Vec<u8>>>,
-        source: Cell<u8>,
-    }
-
-    impl Server {
-        fn new() -> Self {
-            Self {
-                service: RefCell::new(Service::new(SERVER.into(), Store::in_memory().unwrap()).unwrap()),
-                sent: RefCell::new(Vec::new()),
-                source: Cell::new(1),
-            }
-        }
-    }
-
-    impl Transport for Server {
-        fn exchange(&self, request: &[u8]) -> Result<Vec<u8>, Unreachable> {
-            self.sent.borrow_mut().push(request.to_vec());
-            let source = IpAddr::V4(Ipv4Addr::new(192, 0, 2, self.source.get()));
-            Ok(self
-                .service
-                .borrow_mut()
-                .handle(request, source, Instant::now(), 20_000))
-        }
-    }
-
-    struct Down;
-
-    impl Transport for Down {
-        fn exchange(&self, _: &[u8]) -> Result<Vec<u8>, Unreachable> {
-            Err(Unreachable)
-        }
-    }
+    use crate::testing::{Down, PASSWORD, SERVER, Server};
 
     fn contains(haystack: &[u8], needle: &[u8]) -> bool {
         haystack.windows(needle.len()).any(|window| window == needle)

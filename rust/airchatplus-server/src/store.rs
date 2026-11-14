@@ -375,7 +375,7 @@ impl Store {
     }
 
     /// Every table and column, for tests that check nothing else is kept.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     pub fn schema(&self) -> Vec<(String, Vec<String>)> {
         let mut tables = self
             .db
@@ -401,7 +401,7 @@ impl Store {
     }
 
     /// Every value of every row, for tests that look for what must never be kept.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     pub fn dump(&self) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         for (table, columns) in self.schema() {

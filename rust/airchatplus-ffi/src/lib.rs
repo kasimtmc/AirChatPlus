@@ -58,6 +58,8 @@ pub enum AccountError {
     TooManyAttempts { retry_after_seconds: u32 },
     #[error("the session is no longer valid")]
     SessionRefused,
+    #[error("the server refused")]
+    Refused,
     #[error("the server could not be reached")]
     Unreachable,
     #[error("the server and this device do not understand each other")]
@@ -80,6 +82,7 @@ impl From<ClientError> for AccountError {
                 retry_after_seconds: retry_after,
             },
             ClientError::SessionRefused => Self::SessionRefused,
+            ClientError::Refused => Self::Refused,
             ClientError::Unreachable => Self::Unreachable,
             ClientError::Protocol => Self::Protocol,
             ClientError::Crypto(_) => Self::Crypto,

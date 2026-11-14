@@ -6,6 +6,10 @@ edition.workspace = true
 license = "AGPL-3.0-or-later"
 publish.workspace = true
 
+[features]
+# Lets other crates' tests look into the store.
+test-util = []
+
 [dependencies]
 airchat-protocol.workspace = true
 thiserror.workspace = true

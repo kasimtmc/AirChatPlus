@@ -25,6 +25,11 @@ allow = [
     "Zlib",
 ]
 confidence-threshold = 0.9
+exceptions = [
+    # SQLCipher's sources: SQLite's public-domain blessing, and libtomcrypt (WTFPL), which ships in
+    # the crate but is not built here (SQLCipher uses the vendored OpenSSL). Both GPL-compatible.
+    { allow = ["blessing", "WTFPL"], crate = "sqlcipher-src" },
+]
 
 [bans]
 # Two versions of one crate are worth knowing about, not failing on.
@@ -34,8 +39,8 @@ wildcards = "deny"
 allow-wildcard-paths = true
 
 [sources]
-# crates.io, and the protocol from its own repository; nothing else.
+# crates.io, and the protocol and the storage from their own repositories; nothing else.
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = ["https://github.com/kasimtmc/airchat-protocol"]
+allow-git = ["https://github.com/kasimtmc/airchat-protocol", "https://github.com/kasimtmc/airchat-storage"]

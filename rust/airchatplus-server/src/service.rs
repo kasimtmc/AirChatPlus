@@ -269,6 +269,12 @@ impl Service {
         Ok(self.store.taken(name, id)?)
     }
 
+    /// Every value the store keeps, for tests that look for what must never be kept.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn store_dump(&self) -> Vec<Vec<u8>> {
+        self.store.dump()
+    }
+
     /// Deletes mail and requests older than [`MAIL_DAYS`]; run it daily.
     pub fn expire(&self, today: i64) -> Result<(), ServiceError> {
         Ok(self.store.expire(today - MAIL_DAYS, today)?)

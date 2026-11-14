@@ -1,0 +1,518 @@
+//! This device's AirChat+ account: the vault unlocked with the app PIN, the encrypted database, and
+//! the account's keys once signed in (docs/architecture.md §4.1).
+//!
+//! Nothing is stored in clear: the database is SQLCipher under a key from the vault, and the
+//! platform keeps only the PIN record, wrapped once more by its secure hardware.
+
+use std::{
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use airchat_protocol::{
+    account::Action,
+    crypto::{CryptoError, SecretBytes, kem::DecapsulationKey, pin::PinParams},
+    identity::Identity,
+    mail::{self, DELIVERY_KEY_LEN, SignedStaticKey},
+};
+use airchat_storage::{
+    StorageError, Vault, VaultError,
+    database::{self, Migration},
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use zeroize::Zeroizing;
+
+use crate::account::{self, ClientError, Session, Transport};
+
+const DATABASE_FILE: &str = "airchatplus.db";
+/// Shortest app PIN, as AirChat's.
+pub const MIN_PIN_LEN: usize = 6;
+
+/// The schema. Not yet released: migration 1 still grows with stage 2.
+const MIGRATIONS: &[Migration] = &[Migration::sql(
+    "CREATE TABLE account (
+         id INTEGER PRIMARY KEY CHECK (id = 1),
+         server TEXT NOT NULL,
+         name TEXT NOT NULL,
+         identity_seed BLOB NOT NULL,
+         token BLOB NOT NULL,
+         delivery_key BLOB NOT NULL,
+         delivery_key_published INTEGER NOT NULL DEFAULT 0,
+         signed_in_at INTEGER NOT NULL
+     );
+     CREATE TABLE static_keys (
+         version INTEGER PRIMARY KEY,
+         seed BLOB NOT NULL,
+         created_at INTEGER NOT NULL,
+         published INTEGER NOT NULL DEFAULT 0
+     );
+     CREATE TABLE contacts (
+         id INTEGER PRIMARY KEY,
+         server TEXT NOT NULL,
+         name TEXT NOT NULL,
+         identity BLOB NOT NULL UNIQUE,
+         psk BLOB NOT NULL,
+         static_version INTEGER NOT NULL,
+         static_key BLOB NOT NULL,
+         delivery_key BLOB NOT NULL,
+         prekeys_asked_at INTEGER NOT NULL DEFAULT 0,
+         added_at INTEGER NOT NULL,
+         UNIQUE (server, name)
+     );
+     CREATE TABLE sent_requests (
+         id INTEGER PRIMARY KEY,
+         server TEXT NOT NULL,
+         name TEXT NOT NULL,
+         identity BLOB NOT NULL,
+         static_version INTEGER NOT NULL,
+         static_key BLOB NOT NULL,
+         static_signature BLOB NOT NULL,
+         secret BLOB NOT NULL,
+         transcript BLOB NOT NULL,
+         sent_at INTEGER NOT NULL,
+         UNIQUE (server, name)
+     );
+     CREATE TABLE received_requests (
+         id INTEGER PRIMARY KEY,
+         server TEXT NOT NULL,
+         name TEXT NOT NULL,
+         identity BLOB NOT NULL UNIQUE,
+         static_version INTEGER NOT NULL,
+         static_key BLOB NOT NULL,
+         static_signature BLOB NOT NULL,
+         delivery_key BLOB NOT NULL,
+         secret BLOB NOT NULL,
+         transcript BLOB NOT NULL,
+         received_at INTEGER NOT NULL
+     );
+     CREATE TABLE own_prekeys (
+         contact INTEGER NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+         id INTEGER NOT NULL,
+         seed BLOB NOT NULL,
+         created_at INTEGER NOT NULL,
+         PRIMARY KEY (contact, id)
+     );
+     CREATE TABLE their_prekeys (
+         contact INTEGER NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+         id INTEGER NOT NULL,
+         key BLOB NOT NULL,
+         received_at INTEGER NOT NULL,
+         PRIMARY KEY (contact, id)
+     );
+     CREATE TABLE messages (
+         id INTEGER PRIMARY KEY,
+         contact INTEGER NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+         message_id BLOB NOT NULL,
+         outgoing INTEGER NOT NULL,
+         text TEXT NOT NULL,
+         sent_at INTEGER NOT NULL,
+         stored_at INTEGER NOT NULL,
+         delivered INTEGER NOT NULL DEFAULT 0,
+         prekey INTEGER,
+         UNIQUE (contact, outgoing, message_id)
+     );
+     CREATE TABLE outbox (
+         id INTEGER PRIMARY KEY,
+         contact INTEGER NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+         payload BLOB NOT NULL
+     );",
+)];
+
+/// Every table that belongs to the signed-in account; signing out empties them.
+const ACCOUNT_TABLES: &[&str] = &[
+    "outbox",
+    "messages",
+    "their_prekeys",
+    "own_prekeys",
+    "received_requests",
+    "sent_requests",
+    "contacts",
+    "static_keys",
+    "account",
+];
+
+#[derive(Debug, thiserror::Error)]
+pub enum DeviceError {
+    #[error("this device already has its storage")]
+    AlreadyExists,
+    #[error("this device has no storage yet")]
+    NotFound,
+    #[error("the PIN must have at least {MIN_PIN_LEN} characters")]
+    PinTooShort,
+    #[error("already signed in")]
+    SignedIn,
+    #[error("not signed in")]
+    NotSignedIn,
+    #[error("not a valid address")]
+    InvalidAddress,
+    #[error("contacts on other servers come with federation")]
+    OtherServer,
+    #[error("already a contact")]
+    AlreadyContact,
+    #[error("no such contact or request")]
+    NoSuch,
+    #[error("a message must have 1 to 8192 bytes")]
+    InvalidMessage,
+    #[error(transparent)]
+    Vault(#[from] VaultError),
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+    #[error(transparent)]
+    Client(#[from] ClientError),
+}
+
+impl From<rusqlite::Error> for DeviceError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Storage(error.into())
+    }
+}
+
+impl From<airchat_protocol::mail::MailError> for DeviceError {
+    fn from(error: airchat_protocol::mail::MailError) -> Self {
+        match error {
+            airchat_protocol::mail::MailError::Crypto(error) => error.into(),
+            _ => Self::Client(ClientError::Protocol),
+        }
+    }
+}
+
+impl From<CryptoError> for DeviceError {
+    fn from(error: CryptoError) -> Self {
+        Self::Storage(error.into())
+    }
+}
+
+/// The signed-in account's own keys.
+pub(crate) struct Own {
+    pub session: Session,
+    pub delivery_key: SecretBytes<DELIVERY_KEY_LEN>,
+    /// Static keys, newest first.
+    pub static_keys: Vec<(u32, DecapsulationKey)>,
+}
+
+pub struct Device {
+    pub(crate) db: Connection,
+    pub(crate) own: Option<Own>,
+}
+
+impl Device {
+    pub fn exists(dir: &Path) -> bool {
+        database_path(dir).exists()
+    }
+
+    /// Makes this device's encrypted storage, locked by `pin`; returns it with the PIN record,
+    /// which the platform must keep (wrapped by its secure hardware).
+    pub fn create(dir: &Path, pin: &[u8], params: PinParams) -> Result<(Self, Vec<u8>), DeviceError> {
+        if Self::exists(dir) {
+            return Err(DeviceError::AlreadyExists);
+        }
+        if pin.len() < MIN_PIN_LEN {
+            return Err(DeviceError::PinTooShort);
+        }
+        let (vault, record) = Vault::create(pin, params)?;
+        let db = database::open(&database_path(dir), &vault, MIGRATIONS)?;
+        Ok((Self { db, own: None }, record))
+    }
+
+    pub fn unlock(dir: &Path, pin_record: &[u8], pin: &[u8]) -> Result<Self, DeviceError> {
+        if !Self::exists(dir) {
+            return Err(DeviceError::NotFound);
+        }
+        let vault = Vault::unlock_with_pin(pin_record, pin)?;
+        let db = database::open(&database_path(dir), &vault, MIGRATIONS)?;
+        let own = load_own(&db)?;
+        Ok(Self { db, own })
+    }
+
+    /// `name@server` while signed in.
+    pub fn address(&self) -> Option<String> {
+        self.own
+            .as_ref()
+            .map(|own| format!("{}@{}", own.session.name, own.session.server))
+    }
+
+    /// Creates the account `name@server`, keeps its keys here, and publishes what contacts need.
+    pub fn register(
+        &mut self,
+        transport: &dyn Transport,
+        server: &str,
+        typed_name: &str,
+        password: &str,
+    ) -> Result<(), DeviceError> {
+        if self.own.is_some() {
+            return Err(DeviceError::SignedIn);
+        }
+        let session = account::register(transport, server, typed_name, password)?;
+        self.settle(transport, session)
+    }
+
+    /// Signs in with a new identity (A-5); true if that signed out another device.
+    pub fn sign_in(
+        &mut self,
+        transport: &dyn Transport,
+        server: &str,
+        typed_name: &str,
+        password: &str,
+    ) -> Result<bool, DeviceError> {
+        if self.own.is_some() {
+            return Err(DeviceError::SignedIn);
+        }
+        let signed_in = account::sign_in(transport, server, typed_name, password)?;
+        self.settle(transport, signed_in.session)?;
+        Ok(signed_in.replaced)
+    }
+
+    /// Ends the session and forgets the account on this device, whatever the server answers:
+    /// without the session's keys nobody can use it. Its contacts and messages go too; signing in
+    /// again makes a new identity (A-5).
+    pub fn sign_out(&mut self, transport: &dyn Transport) -> Result<(), DeviceError> {
+        let own = self.own.take().ok_or(DeviceError::NotSignedIn)?;
+        let tx = self.db.transaction()?;
+        for table in ACCOUNT_TABLES {
+            tx.execute(&format!("DELETE FROM {table}"), [])?;
+        }
+        tx.commit()?;
+        // Best effort: a session nobody holds the keys to is of no use.
+        let _ = own.session.sign_out(transport);
+        Ok(())
+    }
+
+    /// Publishes what is not published yet: the newest static key and the delivery key's hash.
+    /// Run after signing in and whenever the server could be reached again.
+    pub fn publish(&mut self, transport: &dyn Transport) -> Result<(), DeviceError> {
+        let own = self.own.as_ref().ok_or(DeviceError::NotSignedIn)?;
+        let unpublished: Option<u32> = self
+            .db
+            .query_row(
+                "SELECT version FROM static_keys WHERE published = 0 ORDER BY version DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(version) = unpublished
+            && let Some((_, key)) = own.static_keys.iter().find(|(v, _)| *v == version)
+        {
+            let signed = SignedStaticKey::new(&own.session.identity, version, key.encapsulation_key());
+            own.session.act(transport, Action::PublishStaticKey(signed))?;
+            self.db
+                .execute("UPDATE static_keys SET published = 1 WHERE version <= ?1", [version])?;
+        }
+        let published: bool = self
+            .db
+            .query_row("SELECT delivery_key_published FROM account", [], |row| row.get(0))?;
+        if !published {
+            let hash = mail::delivery_key_hash(&own.delivery_key);
+            own.session.act(transport, Action::SetDeliveryKey { hash })?;
+            self.db.execute("UPDATE account SET delivery_key_published = 1", [])?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn own(&self) -> Result<&Own, DeviceError> {
+        self.own.as_ref().ok_or(DeviceError::NotSignedIn)
+    }
+
+    /// Keeps a new session with a first static key and delivery key, then publishes them.
+    fn settle(&mut self, transport: &dyn Transport, session: Session) -> Result<(), DeviceError> {
+        let delivery_key = SecretBytes::<DELIVERY_KEY_LEN>::random()?;
+        let static_key = DecapsulationKey::generate()?;
+        let now = now_ms();
+        let tx = self.db.transaction()?;
+        for table in ACCOUNT_TABLES {
+            tx.execute(&format!("DELETE FROM {table}"), [])?;
+        }
+        tx.execute(
+            "INSERT INTO account (id, server, name, identity_seed, token, delivery_key, signed_in_at)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                session.server,
+                session.name,
+                &session.identity.seed().expose()[..],
+                &session.token.expose()[..],
+                &delivery_key.expose()[..],
+                now
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO static_keys (version, seed, created_at) VALUES (0, ?1, ?2)",
+            params![&static_key.seed().expose()[..], now],
+        )?;
+        tx.commit()?;
+        self.own = Some(Own {
+            session,
+            delivery_key,
+            static_keys: vec![(0, static_key)],
+        });
+        self.publish(transport)
+    }
+}
+
+fn load_own(db: &Connection) -> Result<Option<Own>, DeviceError> {
+    let row = db
+        .query_row(
+            "SELECT server, name, identity_seed, token, delivery_key FROM account",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    Zeroizing::new(row.get::<_, Vec<u8>>(2)?),
+                    Zeroizing::new(row.get::<_, Vec<u8>>(3)?),
+                    Zeroizing::new(row.get::<_, Vec<u8>>(4)?),
+                ))
+            },
+        )
+        .optional()?;
+    let Some((server, name, seed, token, delivery_key)) = row else {
+        return Ok(None);
+    };
+    let mut static_keys = Vec::new();
+    let mut statement = db.prepare("SELECT version, seed FROM static_keys ORDER BY version DESC")?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, u32>(0)?, Zeroizing::new(row.get::<_, Vec<u8>>(1)?)))
+    })?;
+    for row in rows {
+        let (version, seed) = row?;
+        static_keys.push((version, DecapsulationKey::from_seed(SecretBytes::from_slice(&seed)?)?));
+    }
+    Ok(Some(Own {
+        session: Session {
+            server,
+            name,
+            identity: Identity::from_seed(SecretBytes::from_slice(&seed)?),
+            token: SecretBytes::from_slice(&token)?,
+        },
+        delivery_key: SecretBytes::from_slice(&delivery_key)?,
+        static_keys,
+    }))
+}
+
+fn database_path(dir: &Path) -> PathBuf {
+    dir.join(DATABASE_FILE)
+}
+
+pub(crate) fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use airchat_protocol::account::{Answer, Failure, Request};
+
+    use super::*;
+    use crate::testing::{PASSWORD, SERVER, Server, TEST_PIN_PARAMS};
+
+    fn device(dir: &tempfile::TempDir) -> (Device, Vec<u8>) {
+        Device::create(dir.path(), b"123456", TEST_PIN_PARAMS).unwrap()
+    }
+
+    #[test]
+    fn storage_opens_with_the_pin_only() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            Device::create(dir.path(), b"12345", TEST_PIN_PARAMS),
+            Err(DeviceError::PinTooShort)
+        ));
+        let (_, record) = device(&dir);
+        assert!(matches!(
+            Device::create(dir.path(), b"123456", TEST_PIN_PARAMS),
+            Err(DeviceError::AlreadyExists)
+        ));
+        assert!(matches!(
+            Device::unlock(dir.path(), &record, b"654321"),
+            Err(DeviceError::Vault(VaultError::WrongCredential))
+        ));
+        assert!(
+            Device::unlock(dir.path(), &record, b"123456")
+                .unwrap()
+                .address()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn registering_keeps_the_account_and_publishes_its_keys() {
+        let server = Server::new();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut device, record) = device(&dir);
+        device.register(&server, SERVER, "Ayla", PASSWORD).unwrap();
+        assert_eq!(device.address().unwrap(), "ayla@chat.example.org");
+        match server.ask(Request::Lookup { name: "ayla".into() }) {
+            Answer::Keys { identity, static_key } => {
+                assert_eq!(identity, device.own().unwrap().session.identity.public());
+                assert_eq!(static_key.version, 0);
+            }
+            other => panic!("{other:?}"),
+        }
+        drop(device);
+        // Kept across unlocks.
+        let mut device = Device::unlock(dir.path(), &record, b"123456").unwrap();
+        assert_eq!(device.address().unwrap(), "ayla@chat.example.org");
+        assert!(matches!(
+            device.register(&server, SERVER, "berk", PASSWORD),
+            Err(DeviceError::SignedIn)
+        ));
+        device.sign_out(&server).unwrap();
+        assert!(device.address().is_none());
+        drop(device);
+        assert!(
+            Device::unlock(dir.path(), &record, b"123456")
+                .unwrap()
+                .address()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn signing_in_on_another_device_takes_the_account() {
+        let server = Server::new();
+        let (first_dir, second_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (mut first, _) = device(&first_dir);
+        first.register(&server, SERVER, "ayla", PASSWORD).unwrap();
+        let (mut second, _) = device(&second_dir);
+        assert!(second.sign_in(&server, SERVER, "ayla", PASSWORD).unwrap());
+        match server.ask(Request::Lookup { name: "ayla".into() }) {
+            Answer::Keys { identity, .. } => assert_eq!(identity, second.own().unwrap().session.identity.public()),
+            other => panic!("{other:?}"),
+        }
+        // The first device's session is gone; signing out still forgets it here.
+        assert!(matches!(
+            first.own().unwrap().session.act(&server, Action::SignOut),
+            Err(ClientError::SessionRefused)
+        ));
+        first.sign_out(&server).unwrap();
+        assert!(first.address().is_none());
+        assert!(matches!(
+            server.ask(Request::Lookup { name: "nobody".into() }),
+            Answer::Failure {
+                failure: Failure::Refused,
+                ..
+            }
+        ));
+    }
+
+    /// Requirement S-2: the account's secrets and even its name are never on disk in clear.
+    #[test]
+    fn nothing_of_the_account_is_on_disk_in_clear() {
+        let server = Server::new();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut device, _) = device(&dir);
+        device.register(&server, SERVER, "aylacanary", PASSWORD).unwrap();
+        let own = device.own().unwrap();
+        let secrets: Vec<Vec<u8>> = vec![
+            b"aylacanary".to_vec(),
+            own.session.identity.seed().expose().to_vec(),
+            own.session.token.expose().to_vec(),
+            own.delivery_key.expose().to_vec(),
+            own.static_keys[0].1.seed().expose().to_vec(),
+        ];
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+            for secret in &secrets {
+                assert!(!bytes.windows(secret.len()).any(|w| w == &secret[..]));
+            }
+        }
+    }
+}
