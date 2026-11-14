@@ -1,3 +1,6 @@
 [submodule "external/airchat-media"]
 	path = external/airchat-media
 	url = https://github.com/kasimtmc/airchat-media
+[submodule "external/airchat-protocol"]
+	path = external/airchat-protocol
+	url = https://github.com/kasimtmc/airchat-protocol

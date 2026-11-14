@@ -1,5 +1,5 @@
-//! The account and mail service (protocol §13, §14): one request's bytes in, one answer's bytes
-//! out, and what a mailbox connection needs. No I/O but the store; time is given, so tests can move
+//! The account, mail and file service (protocol §13, §14, §18): one request's bytes in, one answer's
+//! bytes out, and what a mailbox connection needs. No I/O but the store; time is given, so tests can move
 //! it.
 
 use std::{
@@ -19,6 +19,7 @@ use airchat_protocol::{
         pin::{self, PinParams},
         random,
     },
+    drop::{self, FileAnswer, FileRequest, MAX_CHUNKS, SEALED_CHUNK_LEN},
     mail::{self, DELIVERY_KEY_LEN},
 };
 
@@ -43,8 +44,10 @@ const CHALLENGE_LIFETIME: Duration = Duration::from_secs(60);
 const MAX_CHALLENGES: usize = 100_000;
 /// How long a deleted account's name stays taken (§13.4).
 const QUARANTINE_DAYS: i64 = 30;
-/// How long mail and requests wait at most (M-5).
-pub const MAIL_DAYS: i64 = 30;
+/// How long mail, requests and files wait at most (M-5).
+pub const MAIL_DAYS: i64 = drop::KEEP_DAYS;
+/// Bytes of one account's files not taken yet, at most (§18.2).
+const MAX_FILES_WAITING: u64 = 1 << 30;
 /// Requests waiting for one account at most (§14.5).
 const MAX_REQUESTS: u64 = 50;
 /// Mail waiting for one account at most: about 160 MB of the largest mail. Beyond it a deposit is
@@ -283,7 +286,13 @@ impl Service {
         self.store.dump()
     }
 
-    /// Deletes mail and requests older than [`MAIL_DAYS`]; run it daily.
+    /// Bytes of an account's files not taken yet, for tests.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn files_waiting(&self, owner: &str) -> u64 {
+        self.store.files_waiting(owner).unwrap_or(0)
+    }
+
+    /// Deletes mail, requests and files older than [`MAIL_DAYS`]; run it daily.
     pub fn expire(&self, today: i64) -> Result<(), ServiceError> {
         Ok(self.store.expire(today - MAIL_DAYS, today)?)
     }
@@ -413,10 +422,67 @@ impl Service {
                 self.store.add_group_delivery_key(&session.name, hash)?;
             }
             Action::RemoveDeliveryKey { hash } => self.store.remove_group_delivery_key(&session.name, hash)?,
+            Action::StoreFile { length, tokens } => return self.store_file(&session.name, *length, tokens, today),
             // Only as the first frame of a mailbox connection.
             Action::OpenMailbox => return refuse(Failure::Malformed),
         }
         Ok(Answer::Done)
+    }
+
+    /// Room for a file (§18.2): whole sealed chunks, at most 64 MiB of them, within the account's
+    /// 1 GiB of files not taken yet.
+    fn store_file(&mut self, owner: &str, length: u32, tokens: &[[u8; 32]], today: i64) -> Outcome {
+        let length64 = u64::from(length);
+        let whole = length64 > 0
+            && length64.is_multiple_of(SEALED_CHUNK_LEN as u64)
+            && length64 <= MAX_CHUNKS * SEALED_CHUNK_LEN as u64;
+        if !whole || self.store.files_waiting(owner)? + length64 > MAX_FILES_WAITING {
+            return refuse(Failure::Refused);
+        }
+        let file = random::array::<16>()?;
+        let upload = SecretBytes::<32>::random()?;
+        self.store
+            .insert_file(&file, owner, length, &sha256(&[upload.expose()]), tokens, today)?;
+        Ok(Answer::FileStored { file, upload })
+    }
+
+    /// A frame of the files endpoint (§18.2, §18.4), not signed in. Unknown files, wrong tokens and
+    /// files gone are refused alike.
+    pub fn handle_file(&mut self, body: &[u8], source: IpAddr, now: Instant) -> Vec<u8> {
+        let refused = FileAnswer::Failure(Failure::Refused);
+        let answer = match FileRequest::decode(body) {
+            Err(_) => FileAnswer::Failure(Failure::Malformed),
+            Ok(_) if self.limits.deposit(source, now).is_some() => FileAnswer::Failure(Failure::TooManyAttempts),
+            Ok(request) => self.file_answer(request).unwrap_or(refused),
+        };
+        answer.encode()
+    }
+
+    fn file_answer(&mut self, request: FileRequest) -> Result<FileAnswer, ServiceError> {
+        let refused = FileAnswer::Failure(Failure::Refused);
+        Ok(match request {
+            FileRequest::Upload { file, upload, content } => match self.store.file(&file)? {
+                Some((length, upload_hash, false))
+                    if equal_in_constant_time(&sha256(&[&upload[..]]), &upload_hash)
+                        && content.len() as u64 == length =>
+                {
+                    self.store.put_file_content(&file, &content)?;
+                    FileAnswer::Done
+                }
+                _ => refused,
+            },
+            FileRequest::Download { file, token } => match self.store.file_content(&file, &drop::token_hash(&token))? {
+                Some(content) => FileAnswer::Content(content),
+                None => refused,
+            },
+            FileRequest::Taken { file, token } => {
+                if self.store.take_file(&file, &drop::token_hash(&token))? {
+                    FileAnswer::Done
+                } else {
+                    refused
+                }
+            }
+        })
     }
 
     /// Whether `auth_key` is the account's. Without an account the same slow hash is computed
@@ -834,6 +900,95 @@ mod tests {
     }
 
     #[test]
+    fn files_wait_until_every_token_took_them() {
+        use airchat_protocol::drop::{FileAnswer, FileRequest, SEALED_CHUNK_LEN, token_hash};
+        use zeroize::Zeroizing;
+        let mut net = Net::new();
+        let me = identity(1);
+        let session = net.mail_account(&me, "kasim", 7);
+        let (one, two) = ([0x31; 32], [0x32; 32]);
+        let store = |net: &mut Net, length: u32, tokens: Vec<[u8; 32]>| {
+            net.act(&me, &session, Action::StoreFile { length, tokens })
+        };
+        // Whole sealed chunks only.
+        assert_eq!(failure(store(&mut net, 100, vec![token_hash(&one)])), Failure::Refused);
+        let Answer::FileStored { file, upload } = store(
+            &mut net,
+            2 * SEALED_CHUNK_LEN as u32,
+            vec![token_hash(&one), token_hash(&two)],
+        ) else {
+            panic!()
+        };
+        let source = net.source;
+        let mut files = |request: FileRequest| {
+            FileAnswer::decode(&net.service.handle_file(&request.encode(), source, Instant::now())).unwrap()
+        };
+        let content = vec![0xc5; 2 * SEALED_CHUNK_LEN];
+        // A wrong upload token or length is refused; nothing is to be had before the upload.
+        let wrong = FileRequest::Upload {
+            file,
+            upload: Zeroizing::new([0; 32]),
+            content: content.clone(),
+        };
+        assert_eq!(files(wrong), FileAnswer::Failure(Failure::Refused));
+        let download = |token: [u8; 32]| FileRequest::Download {
+            file,
+            token: Zeroizing::new(token),
+        };
+        assert_eq!(files(download(one)), FileAnswer::Failure(Failure::Refused));
+        let upload_frame = FileRequest::Upload {
+            file,
+            upload: Zeroizing::new(*upload.expose()),
+            content: content.clone(),
+        };
+        assert_eq!(files(upload_frame.clone()), FileAnswer::Done);
+        assert_eq!(files(upload_frame), FileAnswer::Failure(Failure::Refused), "once");
+        assert_eq!(files(download(one)), FileAnswer::Content(content.clone()));
+        assert_eq!(files(download([0x33; 32])), FileAnswer::Failure(Failure::Refused));
+        let taken = |token: [u8; 32]| FileRequest::Taken {
+            file,
+            token: Zeroizing::new(token),
+        };
+        assert_eq!(files(taken(one)), FileAnswer::Done);
+        assert_eq!(files(download(one)), FileAnswer::Failure(Failure::Refused), "spent");
+        assert_eq!(files(download(two)), FileAnswer::Content(content));
+        assert_eq!(files(taken(two)), FileAnswer::Done);
+        // The last token took it: the file is gone.
+        assert!(net.service.store.file(&file).unwrap().is_none());
+    }
+
+    #[test]
+    fn files_have_a_quota_and_go_after_seven_days() {
+        use airchat_protocol::drop::{MAX_CHUNKS, SEALED_CHUNK_LEN, token_hash};
+        let mut net = Net::new();
+        let me = identity(1);
+        let session = net.mail_account(&me, "kasim", 7);
+        let largest = (MAX_CHUNKS as usize * SEALED_CHUNK_LEN) as u32;
+        let mut store = |length: u32| {
+            net.act(
+                &me,
+                &session,
+                Action::StoreFile {
+                    length,
+                    tokens: vec![token_hash(&[1; 32])],
+                },
+            )
+        };
+        assert_eq!(
+            failure(store(largest + SEALED_CHUNK_LEN as u32)),
+            Failure::Refused,
+            "over 64 MiB"
+        );
+        // 1 GiB is about 15.6 files of 64 MiB.
+        for _ in 0..15 {
+            assert!(matches!(store(largest), Answer::FileStored { .. }));
+        }
+        assert_eq!(failure(store(largest)), Failure::Refused, "over 1 GiB");
+        net.service.expire(TODAY + MAIL_DAYS + 1).unwrap();
+        assert_eq!(net.service.store.files_waiting("kasim").unwrap(), 0);
+    }
+
+    #[test]
     fn deposits_need_the_delivery_key_and_refuse_alike() {
         let mut net = Net::new();
         let me = identity(1);
@@ -1008,6 +1163,11 @@ mod tests {
                 ][..],
             ),
             ("delivery_keys", &["name", "hash"][..]),
+            ("file_tokens", &["file", "hash"][..]),
+            (
+                "files",
+                &["id", "owner", "length", "upload_hash", "stored_day", "content"][..],
+            ),
             ("group_delivery_keys", &["name", "hash"][..]),
             ("mailbox", &["id", "name", "request", "body", "arrived_day"][..]),
             ("meta", &["key", "value"][..]),

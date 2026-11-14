@@ -1,8 +1,8 @@
 //! Static key renewal (protocol §6.9, §14.3): a new static key every week, published at the server
 //! and told to every contact until it takes it; an older one kept while it may still be needed.
 //!
-//! Unlike AirChat, which keeps an older key 25 hours (envelopes live a day), this keeps it 30 days
-//! after the next one: mail and requests sealed to it may wait that long at the server (M-5).
+//! Unlike AirChat, which keeps an older key 25 hours (envelopes live a day), this keeps it 8 days
+//! after the next one: mail and requests sealed to it may wait 7 days at the server (M-5).
 
 use airchat_protocol::{chat::ChatMessage, crypto::kem::DecapsulationKey, mail::SignedStaticKey};
 use rusqlite::params;
@@ -16,7 +16,7 @@ const DAY_MS: i64 = 86_400_000;
 /// A new static key after a week.
 const RENEW_MS: i64 = 7 * DAY_MS;
 /// An older key lives on this long after the next one is made.
-const KEEP_MS: i64 = 30 * DAY_MS;
+const KEEP_MS: i64 = 8 * DAY_MS;
 /// A contact that has not taken the newest key is told again after a day.
 const TELL_AGAIN_MS: i64 = DAY_MS;
 
@@ -88,7 +88,7 @@ impl Device {
         Ok(())
     }
 
-    /// Forgets an older key once every contact took a newer one and the next one is 30 days old.
+    /// Forgets an older key once every contact took a newer one and the next one is 8 days old.
     fn forget(&mut self, newest: u32, now: i64) -> Result<(), DeviceError> {
         let oldest_taken: u32 = self.db.query_row(
             "SELECT coalesce(min(our_static_taken), ?1) FROM contacts",
@@ -179,7 +179,7 @@ mod tests {
         berk.send_text(&server, to_ayla, "after the renewal").unwrap();
         assert_eq!(connect(&server, &mut ayla).len(), 1, "the text opens");
 
-        // Kept 30 days after the next one, then forgotten; version 1 stays, the newest berk took.
+        // Kept 8 days after the next one, then forgotten; version 1 stays, the newest berk took.
         ayla.maintain_at(&server, week + KEEP_MS - 1).unwrap();
         assert_eq!(versions(&ayla), [0, 1, 2], "renewed again meanwhile");
         ayla.maintain_at(&server, week + KEEP_MS).unwrap();

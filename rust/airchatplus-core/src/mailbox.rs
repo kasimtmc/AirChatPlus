@@ -66,6 +66,8 @@ pub enum Event {
     },
     /// A relay room waits: the platform should open the rooms of [`Device::relays`].
     RelayWanted,
+    /// A file waits to be downloaded: the platform should carry the transfers (§18).
+    FilesWaiting,
     /// A call's news: ringing, answered, ended, audio and video to play (§8.5, §8.6).
     Call(airchat_media::Event),
     /// A contact called while this device could not ring (§17.1).
@@ -82,6 +84,15 @@ pub enum Event {
     },
     /// We were removed from a group, or it ended.
     GroupLeft {
+        group: GroupRow,
+    },
+    /// A group file's content arrived whole (§16.4).
+    GroupFileReceived {
+        group: GroupRow,
+        message: GroupMessageRow,
+    },
+    /// An admin deleted a group for everyone: its messages are gone.
+    GroupDeleted {
         group: GroupRow,
     },
     GroupMessageReceived {
@@ -242,6 +253,15 @@ impl Device {
             }
             ServerFrame::Mail { id, mail } => {
                 outcome.events = self.take_mail(&mail)?;
+                // A new epoch may open group mail that came before its update.
+                if outcome
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, Event::GroupJoined { .. } | Event::GroupChanged { .. }))
+                {
+                    let more = self.retry_held_mail()?;
+                    outcome.events.extend(more);
+                }
                 outcome.reply = Some(DeviceFrame::Taken { id }.encode());
                 // A group joined or changed may have made a delivery key the server must know.
                 let _ = self.publish(transport);
@@ -589,7 +609,13 @@ impl Device {
             };
             return self.take_payload(&row, &payload);
         }
-        Ok(self.take_group_mail(bytes)?.unwrap_or_default())
+        match self.take_group_mail(bytes)? {
+            Some(events) => Ok(events),
+            None => {
+                self.hold_mail(bytes)?;
+                Ok(Vec::new())
+            }
+        }
     }
 
     /// Opens mail from a contact with the prekey it names, which then goes, or a static key.
@@ -724,10 +750,9 @@ impl Device {
             ChatMessage::RelayInvite(invite) if invite.purpose == airchat_protocol::relay::Purpose::Call => {
                 events.extend(self.take_call_invite(row.id, &invite));
             }
-            ChatMessage::RelayInvite(invite) => {
-                self.take_invite(row.id, &invite)?;
-                events.push(Event::RelayWanted);
-            }
+            // Files no longer go over a relay (§15.1).
+            ChatMessage::RelayInvite(_) => {}
+            ChatMessage::FileDrop(drop) => events.extend(self.take_drop(row.id, &drop)?),
             ChatMessage::DeliveryKey(key) => {
                 self.db.execute(
                     "UPDATE contacts SET delivery_key = ?2 WHERE id = ?1",

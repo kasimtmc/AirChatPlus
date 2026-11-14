@@ -5,8 +5,7 @@
 //! first update in mail from the admin, its contact. Members answer what they store with a signed
 //! *received*, so a sender sees who has its message.
 //!
-//! Not yet: files in groups, deleting a group for everyone, more than one admin (but when the last
-//! one leaves), members on other servers.
+//! Files in groups are in [`crate::group_files`]. Not yet: members on other servers.
 
 use airchat_protocol::{
     account::Action,
@@ -22,18 +21,21 @@ use zeroize::Zeroizing;
 use crate::{
     account::{ClientError, Transport},
     device::{Device, DeviceError, now_ms},
-    mailbox::{ContactId, Event, deposit, lookup},
+    mailbox::{ContactId, Event, FileInfo, deposit, lookup},
 };
 
 pub type GroupRow = i64;
 pub type GroupMessageRow = i64;
 
 const DAY_MS: i64 = 86_400_000;
-/// What waits for a member, and the epochs behind the newest, are kept this long: mail may wait
-/// as long at a server (§14.5).
-const KEEP_MS: i64 = 30 * DAY_MS;
+/// What waits for a member, and the epochs behind the newest, are kept this long: mail may wait 7
+/// days at a server (§14.5), and a day more covers clocks and connections.
+const KEEP_MS: i64 = 8 * DAY_MS;
 /// A group delivery key replaced after a removal still opens the server this long (§16.2).
 const OLD_KEY_MS: i64 = 3600 * 1000;
+/// Group mail no epoch held opens is kept this long, and at most this many pieces (§16.3).
+const HOLD_MS: i64 = DAY_MS;
+const MAX_HELD: i64 = 256;
 const MAX_TEXT: usize = 8192;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +66,10 @@ pub struct GroupMessage {
     pub stored_at: i64,
     /// Members that said they have it, for one of ours.
     pub received_by: Vec<String>,
+    /// For a file (§16.4): what it is and how much of it is here.
+    pub file: Option<FileInfo>,
+    /// A file not delivered, or no longer to be had, within the 7 days (§18).
+    pub failed: bool,
 }
 
 /// Bytes read from the database that are secret.
@@ -74,10 +80,10 @@ type HeldEpoch = (GroupRow, Vec<u8>, u64, Secret);
 type Queued = (i64, GroupRow, u64, Vec<u8>, Secret);
 
 /// One epoch the device holds.
-struct Epoch {
-    epoch: u64,
-    key: SecretBytes<32>,
-    roster: Roster,
+pub(crate) struct Epoch {
+    pub(crate) epoch: u64,
+    pub(crate) key: SecretBytes<32>,
+    pub(crate) roster: Roster,
 }
 
 impl Device {
@@ -162,6 +168,37 @@ impl Device {
         Ok(())
     }
 
+    /// Makes a member an admin, or no longer one, in a group we are an admin of, with a new epoch.
+    /// A roster always keeps an admin.
+    pub fn set_admin(
+        &mut self,
+        transport: &dyn Transport,
+        group: GroupRow,
+        address: &str,
+        admin: bool,
+    ) -> Result<(), DeviceError> {
+        let newest = self.newest_epoch(group)?;
+        self.check_admin(&newest.roster)?;
+        if !newest.roster.members().iter().any(|m| m.name == address) {
+            return Err(DeviceError::NoSuch);
+        }
+        let role = if admin { Role::Admin } else { Role::Member };
+        let members = self
+            .refreshed(transport, &newest.roster)?
+            .into_iter()
+            .map(|mut m| {
+                if m.name == address {
+                    m.role = role;
+                }
+                m
+            })
+            .collect();
+        let roster = Roster::new(newest.roster.group_id, newest.epoch + 1, &newest.roster.name, members)?;
+        self.start_epoch(group, Some(&newest), roster)?;
+        let _ = self.flush(transport);
+        Ok(())
+    }
+
     /// Leaves a group (§16.3): the members are told, and the group's keys go once that is sent.
     /// The last admin of a larger group first hands the group to another member, leaving with
     /// the same update.
@@ -194,6 +231,17 @@ impl Device {
         Ok(())
     }
 
+    /// Deletes a group we are an admin of, for every member (§9.2): its messages go here at once,
+    /// its keys once the deletion is sent.
+    pub fn delete_group(&mut self, transport: &dyn Transport, group: GroupRow) -> Result<(), DeviceError> {
+        let newest = self.newest_epoch(group)?;
+        self.check_admin(&newest.roster)?;
+        self.send_content(group, &newest, &Content::Deleted, None)?;
+        self.forget_group(group)?;
+        let _ = self.flush(transport);
+        Ok(())
+    }
+
     /// Sends a text to every member, kept as ours.
     pub fn send_group_text(
         &mut self,
@@ -211,9 +259,9 @@ impl Device {
         let own = self.own()?;
         let address = format!("{}@{}", own.session.name, own.session.server);
         self.db.execute(
-            "INSERT INTO group_messages (group_row, message_id, sender, outgoing, kind, text, sent_at, stored_at)
-             VALUES (?1, ?2, ?3, 1, 0, ?4, ?5, ?5)",
-            params![group, &message_id[..], address, text, sent_at],
+            "INSERT INTO group_messages (group_row, message_id, sender, outgoing, kind, text, sent_at, stored_at, epoch)
+             VALUES (?1, ?2, ?3, 1, 0, ?4, ?5, ?5, ?6)",
+            params![group, &message_id[..], address, text, sent_at, sql(newest.epoch)],
         )?;
         let row = self.db.last_insert_rowid();
         let _ = self.flush(transport);
@@ -222,7 +270,9 @@ impl Device {
 
     pub fn groups(&self) -> Result<Vec<Group>, DeviceError> {
         let rows: Vec<(GroupRow, String, bool)> = {
-            let mut statement = self.db.prepare("SELECT id, name, gone FROM groups ORDER BY id")?;
+            let mut statement = self
+                .db
+                .prepare("SELECT id, name, gone FROM groups WHERE deleted_at IS NULL ORDER BY id")?;
             statement
                 .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
                 .collect::<Result<_, _>>()?
@@ -256,8 +306,8 @@ impl Device {
     /// A group's conversation, in the order this device stored it.
     pub fn group_messages(&self, group: GroupRow) -> Result<Vec<GroupMessage>, DeviceError> {
         let mut statement = self.db.prepare(
-            "SELECT id, sender, outgoing, kind, text, sent_at, stored_at FROM group_messages
-             WHERE group_row = ?1 ORDER BY id",
+            "SELECT id, sender, outgoing, kind, text, sent_at, stored_at, file_size, file_name, mime, stored, failed
+             FROM group_messages WHERE group_row = ?1 ORDER BY id",
         )?;
         let mut messages: Vec<GroupMessage> = statement
             .query_map([group], |row| {
@@ -270,6 +320,16 @@ impl Device {
                     sent_at: row.get(5)?,
                     stored_at: row.get(6)?,
                     received_by: Vec::new(),
+                    file: match row.get::<_, Option<i64>>(7)? {
+                        Some(size) => Some(FileInfo {
+                            name: row.get(8)?,
+                            mime: row.get(9)?,
+                            size: size.unsigned_abs(),
+                            stored: row.get::<_, i64>(10)?.unsigned_abs(),
+                        }),
+                        None => None,
+                    },
+                    failed: row.get(11)?,
                 })
             })?
             .collect::<Result<_, _>>()?;
@@ -465,6 +525,9 @@ impl Device {
         )?;
         self.db
             .execute("DELETE FROM update_parts WHERE received_at < ?1", [now - KEEP_MS])?;
+        // A deleted group is remembered as long as its updates may wait at the server (§16.3).
+        self.db
+            .execute("DELETE FROM groups WHERE deleted_at < ?1", [now - KEEP_MS])?;
         Ok(())
     }
 
@@ -473,19 +536,24 @@ impl Device {
         let Ok(update) = Update::read(bytes) else {
             return Ok(Vec::new());
         };
+        let update_id = group::update_id(bytes);
         let me = self.own()?.session.identity.public();
-        let known: Option<(GroupRow, bool, i64)> = self
+        let known: Option<(GroupRow, bool, i64, Option<i64>)> = self
             .db
             .query_row(
-                "SELECT id, gone, epoch FROM groups WHERE group_id = ?1",
+                "SELECT id, gone, epoch, deleted_at FROM groups WHERE group_id = ?1",
                 [&update.group_id[..]],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
+        // A deleted group does not come back (§9.2).
+        if known.is_some_and(|(.., deleted)| deleted.is_some()) {
+            return Ok(Vec::new());
+        }
         // Being added, or added again after we left or were removed: by a contact, an admin in the
         // roster, with an epoch newer than any we held (else it is an old update replayed).
-        if known.is_none_or(|(_, gone, _)| gone) {
-            if known.is_some_and(|(_, _, held)| sql(update.epoch) <= held) {
+        if known.is_none_or(|(_, gone, ..)| gone) {
+            if known.is_some_and(|(_, _, held, _)| sql(update.epoch) <= held) {
                 return Ok(Vec::new());
             }
             let by_contact: Option<bool> = self
@@ -537,7 +605,7 @@ impl Device {
                 [&delivery_key.expose()[..]],
             )?;
             tx.commit()?;
-            let epoch = self.keep_epoch(group, opened.epoch_key, opened.roster)?;
+            let epoch = self.keep_epoch(group, opened.epoch_key, opened.roster, update_id, false)?;
             self.send_content(
                 group,
                 &epoch,
@@ -552,7 +620,10 @@ impl Device {
         let Ok(newest) = self.newest_epoch(group) else {
             return Ok(Vec::new());
         };
-        if update.epoch <= newest.epoch || !newest.roster.is_admin(&update.signer) {
+        if update.epoch == newest.epoch {
+            return self.take_rival_update(group, &update, update_id, newest);
+        }
+        if update.epoch < newest.epoch || !newest.roster.is_admin(&update.signer) {
             return Ok(Vec::new());
         }
         if !update.addresses(&me) {
@@ -568,20 +639,185 @@ impl Device {
             .members()
             .iter()
             .any(|m| opened.roster.member(&m.identity).is_none());
-        let epoch = self.keep_epoch(group, opened.epoch_key, opened.roster)?;
+        let epoch = self.keep_epoch(group, opened.epoch_key, opened.roster, update_id, false)?;
         if removed {
             self.renew_delivery_key(group, &epoch)?;
         } else {
-            // Members added since learn it this way (§16.2).
-            let key: Zeroizing<Vec<u8>> = Zeroizing::new(self.db.query_row(
-                "SELECT delivery_key FROM groups WHERE id = ?1",
-                [group],
-                |row| row.get(0),
-            )?);
-            let key = Zeroizing::new(array::<32>(&key)?);
-            self.send_content(group, &epoch, &Content::DeliveryKey(key), None)?;
+            self.tell_delivery_key(group, &epoch)?;
         }
         Ok(vec![Event::GroupChanged { group }])
+    }
+
+    /// Another update of the epoch we hold (§9.2): the one with the smaller update id is the
+    /// group's. Taking it replaces the epoch's key and roster; our own messages of the epoch are
+    /// sealed afresh; and if the update set aside was ours, its change is made again on top.
+    fn take_rival_update(
+        &mut self,
+        group: GroupRow,
+        update: &Update,
+        update_id: [u8; 16],
+        held: Epoch,
+    ) -> Result<Vec<Event>, DeviceError> {
+        let (held_id, ours): (Option<Vec<u8>>, bool) = self.db.query_row(
+            "SELECT update_id, ours FROM group_epochs WHERE group_row = ?1 AND epoch = ?2",
+            params![group, sql(held.epoch)],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let smaller = held_id.is_some_and(|held_id| update_id[..] < held_id[..]);
+        // Its signer must be an admin of the epoch before, which this device holds.
+        let previous = match held.epoch.checked_sub(1) {
+            Some(epoch) => self.epoch(group, epoch)?,
+            None => None,
+        };
+        let Some(previous) = previous.filter(|p| smaller && p.roster.is_admin(&update.signer)) else {
+            return Ok(Vec::new());
+        };
+        let me = self.own()?.session.identity.public();
+        if !update.addresses(&me) {
+            self.db.execute("UPDATE groups SET gone = 1 WHERE id = ?1", [group])?;
+            self.drop_keys(group)?;
+            return Ok(vec![Event::GroupLeft { group }]);
+        }
+        let Some(opened) = self.open_update(update, &me) else {
+            return Ok(Vec::new());
+        };
+        // What we queued under the key set aside would not open: seal it again.
+        let stale: Vec<(i64, Vec<u8>)> = {
+            let mut statement = self
+                .db
+                .prepare("SELECT id, record FROM group_outbox WHERE group_row = ?1 AND epoch = ?2")?;
+            statement
+                .query_map(params![group, sql(held.epoch)], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<_, _>>()?
+        };
+        for (id, record) in stale {
+            if matches!(ChatMessage::decode(&record), Ok(Some(ChatMessage::GroupMessage(_)))) {
+                self.db.execute("DELETE FROM group_outbox WHERE id = ?1", [id])?;
+            }
+        }
+        let removed = previous
+            .roster
+            .members()
+            .iter()
+            .any(|m| opened.roster.member(&m.identity).is_none());
+        let epoch = self.keep_epoch(group, opened.epoch_key, opened.roster, update_id, false)?;
+        if removed {
+            self.renew_delivery_key(group, &epoch)?;
+        } else {
+            self.tell_delivery_key(group, &epoch)?;
+        }
+        self.reseal_own(group, &epoch)?;
+        if ours {
+            self.redo(group, &previous.roster, &held.roster, &epoch)?;
+        }
+        Ok(vec![Event::GroupChanged { group }])
+    }
+
+    /// Our texts of an epoch whose key was replaced, sealed again with the same ids (§9.2).
+    fn reseal_own(&mut self, group: GroupRow, epoch: &Epoch) -> Result<(), DeviceError> {
+        let texts: Vec<(Vec<u8>, String)> = {
+            let mut statement = self.db.prepare(
+                "SELECT message_id, text FROM group_messages WHERE group_row = ?1 AND outgoing = 1 AND epoch = ?2
+                 AND kind = 0",
+            )?;
+            statement
+                .query_map(params![group, sql(epoch.epoch)], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<_, _>>()?
+        };
+        for (message_id, text) in texts {
+            let content = Content::Text(Zeroizing::new(text));
+            self.send_content_as(group, epoch, &content, None, Some(array(&message_id)?))?;
+        }
+        Ok(())
+    }
+
+    /// Our change that lost to another admin's, made again on the roster that stands (§9.2):
+    /// members we added are added, those we removed removed, roles and the name we changed changed.
+    fn redo(&mut self, group: GroupRow, before: &Roster, ours: &Roster, standing: &Epoch) -> Result<(), DeviceError> {
+        let me = self.own()?.session.identity.public();
+        if !standing.roster.is_admin(&me) {
+            return Ok(());
+        }
+        let mut members = standing.roster.members().to_vec();
+        for member in ours.members() {
+            match before.member(&member.identity) {
+                None if !members.iter().any(|m| m.identity == member.identity) => members.push(member.clone()),
+                Some(was) if was.role != member.role => {
+                    if let Some(m) = members.iter_mut().find(|m| m.identity == member.identity) {
+                        m.role = member.role;
+                    }
+                }
+                _ => {}
+            }
+        }
+        members.retain(|m| before.member(&m.identity).is_none() || ours.member(&m.identity).is_some());
+        let name = if ours.name != before.name {
+            &ours.name
+        } else {
+            &standing.roster.name
+        };
+        let same = name == &standing.roster.name
+            && members.len() == standing.roster.members().len()
+            && members
+                .iter()
+                .all(|m| standing.roster.member(&m.identity).is_some_and(|s| s.role == m.role));
+        if same {
+            return Ok(());
+        }
+        let roster = Roster::new(standing.roster.group_id, standing.epoch + 1, name, members)?;
+        self.start_epoch(group, Some(standing), roster)
+    }
+
+    /// Tells the members our delivery key for the group in this epoch (§16.2).
+    fn tell_delivery_key(&mut self, group: GroupRow, epoch: &Epoch) -> Result<(), DeviceError> {
+        let key: Zeroizing<Vec<u8>> = Zeroizing::new(self.db.query_row(
+            "SELECT delivery_key FROM groups WHERE id = ?1",
+            [group],
+            |row| row.get(0),
+        )?);
+        let key = Zeroizing::new(array::<32>(&key)?);
+        self.send_content(group, epoch, &Content::DeliveryKey(key), None)?;
+        Ok(())
+    }
+
+    /// Keeps group mail no epoch held opens: it may be of an epoch whose update is still on its
+    /// way, or of another update of the epoch (§16.3).
+    pub(crate) fn hold_mail(&mut self, bytes: &[u8]) -> Result<(), DeviceError> {
+        let now = now_ms();
+        self.db.execute(
+            "INSERT INTO held_mail (mail, received_at) VALUES (?1, ?2)",
+            params![bytes, now],
+        )?;
+        self.db.execute(
+            "DELETE FROM held_mail WHERE received_at < ?1
+             OR id NOT IN (SELECT id FROM held_mail ORDER BY id DESC LIMIT ?2)",
+            params![now - HOLD_MS, MAX_HELD],
+        )?;
+        Ok(())
+    }
+
+    /// Tries the held mail again, after an epoch came: what opens now is taken.
+    pub(crate) fn retry_held_mail(&mut self) -> Result<Vec<Event>, DeviceError> {
+        let mut events = Vec::new();
+        loop {
+            let held: Vec<(i64, Vec<u8>)> = {
+                let mut statement = self.db.prepare("SELECT id, mail FROM held_mail ORDER BY id")?;
+                statement
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<Result<_, _>>()?
+            };
+            let mut progress = false;
+            for (id, mail) in held {
+                if let Some(more) = self.take_group_mail(&mail)? {
+                    self.db.execute("DELETE FROM held_mail WHERE id = ?1", [id])?;
+                    events.extend(more);
+                    progress = true;
+                }
+            }
+            if !progress {
+                return Ok(events);
+            }
+        }
     }
 
     /// A group message in group mail of `epoch` (§9.3, §16.3).
@@ -703,8 +939,22 @@ impl Device {
                 }
                 events.push(Event::GroupChanged { group });
             }
-            // Not yet: files in groups, deleting a group.
-            Content::File(_) | Content::Deleted => {}
+            // Only an admin deletes a group, one still an admin as far as this device knows (§9.2).
+            Content::Deleted if held_roster.is_admin(&sender) && newest.roster.is_admin(&sender) => {
+                self.forget_group(group)?;
+                self.drop_keys(group)?;
+                events.push(Event::GroupDeleted { group });
+            }
+            Content::File(meta) => {
+                if let Some(message) =
+                    self.take_group_file(group, epoch, &address, &message.message_id, sent_at, &meta)?
+                {
+                    events.push(Event::GroupMessageReceived { group, message });
+                }
+                self.send_content(group, &newest, &Content::Received(message.message_id), Some(sender))?;
+            }
+            Content::FileDrop(drop) => events.extend(self.take_group_drop(group, &address, &drop)?),
+            Content::Deleted => {}
         }
         Ok(events)
     }
@@ -775,7 +1025,7 @@ impl Device {
             // We left with this update: no key of the new epoch for us.
             return Ok(());
         }
-        let epoch = self.keep_epoch(group, epoch_key, roster)?;
+        let epoch = self.keep_epoch(group, epoch_key, roster, update_id, true)?;
         if removed {
             self.renew_delivery_key(group, &epoch)?;
         }
@@ -783,15 +1033,30 @@ impl Device {
     }
 
     /// Keeps an epoch's key and roster as the newest, and what the roster says of delivery keys.
-    fn keep_epoch(&mut self, group: GroupRow, key: SecretBytes<32>, roster: Roster) -> Result<Epoch, DeviceError> {
+    fn keep_epoch(
+        &mut self,
+        group: GroupRow,
+        key: SecretBytes<32>,
+        roster: Roster,
+        update_id: [u8; 16],
+        ours: bool,
+    ) -> Result<Epoch, DeviceError> {
         let tx = self.db.transaction()?;
         tx.execute(
-            "UPDATE group_epochs SET superseded_at = ?2 WHERE group_row = ?1 AND superseded_at IS NULL",
-            params![group, now_ms()],
+            "UPDATE group_epochs SET superseded_at = ?2 WHERE group_row = ?1 AND superseded_at IS NULL AND epoch < ?3",
+            params![group, now_ms(), sql(roster.epoch)],
         )?;
         tx.execute(
-            "INSERT OR REPLACE INTO group_epochs (group_row, epoch, epoch_key, roster) VALUES (?1, ?2, ?3, ?4)",
-            params![group, sql(roster.epoch), &key.expose()[..], &roster.encode()[..]],
+            "INSERT OR REPLACE INTO group_epochs (group_row, epoch, epoch_key, roster, update_id, ours)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                group,
+                sql(roster.epoch),
+                &key.expose()[..],
+                &roster.encode()[..],
+                &update_id[..],
+                ours
+            ],
         )?;
         tx.execute(
             "UPDATE groups SET name = ?2, epoch = max(epoch, ?3) WHERE id = ?1",
@@ -838,7 +1103,7 @@ impl Device {
 
     /// Seals `content` as our group message of `epoch` and queues it for one member, or all;
     /// returns when it was sent.
-    fn send_content(
+    pub(crate) fn send_content(
         &mut self,
         group: GroupRow,
         epoch: &Epoch,
@@ -848,7 +1113,7 @@ impl Device {
         self.send_content_as(group, epoch, content, to, None)
     }
 
-    fn send_content_as(
+    pub(crate) fn send_content_as(
         &mut self,
         group: GroupRow,
         epoch: &Epoch,
@@ -907,6 +1172,30 @@ impl Device {
         Ok(())
     }
 
+    /// A group deleted: its messages go at once; the group is remembered, out of sight, so that it
+    /// does not come back.
+    fn forget_group(&mut self, group: GroupRow) -> Result<(), DeviceError> {
+        let files: Vec<i64> = {
+            let mut statement = self
+                .db
+                .prepare("SELECT id FROM group_messages WHERE group_row = ?1 AND file_size IS NOT NULL")?;
+            statement
+                .query_map([group], |row| row.get(0))?
+                .collect::<Result<_, _>>()?
+        };
+        for file in files {
+            self.files.delete(-file)?;
+        }
+        let tx = self.db.transaction()?;
+        tx.execute("DELETE FROM group_messages WHERE group_row = ?1", [group])?;
+        tx.execute(
+            "UPDATE groups SET gone = 1, deleted_at = ?2 WHERE id = ?1",
+            params![group, now_ms()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Forgets a group's keys and what waits to be sent; its messages stay.
     fn drop_keys(&mut self, group: GroupRow) -> Result<(), DeviceError> {
         let tx = self.db.transaction()?;
@@ -930,7 +1219,7 @@ impl Device {
             .find_map(|(_, key)| update.open(me, key).ok())
     }
 
-    fn newest_epoch(&self, group: GroupRow) -> Result<Epoch, DeviceError> {
+    pub(crate) fn newest_epoch(&self, group: GroupRow) -> Result<Epoch, DeviceError> {
         let epoch: Option<i64> = self.db.query_row(
             "SELECT max(epoch) FROM group_epochs WHERE group_row = ?1",
             [group],
@@ -940,7 +1229,7 @@ impl Device {
             .ok_or(DeviceError::NoSuch)
     }
 
-    fn epoch(&self, group: GroupRow, epoch: u64) -> Result<Option<Epoch>, DeviceError> {
+    pub(crate) fn epoch(&self, group: GroupRow, epoch: u64) -> Result<Option<Epoch>, DeviceError> {
         let row: Option<(Secret, Secret)> = self
             .db
             .query_row(
@@ -1086,16 +1375,16 @@ fn held_members(roster: &Roster) -> Vec<PublicIdentity> {
 }
 
 /// Epochs count up from 0; SQLite keeps them as its integers.
-fn sql(epoch: u64) -> i64 {
+pub(crate) fn sql(epoch: u64) -> i64 {
     i64::try_from(epoch).unwrap_or(i64::MAX)
 }
 
-fn array<const N: usize>(bytes: &[u8]) -> Result<[u8; N], DeviceError> {
+pub(crate) fn array<const N: usize>(bytes: &[u8]) -> Result<[u8; N], DeviceError> {
     bytes.try_into().map_err(|_| DeviceError::NoSuch)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         mailbox::tests::{befriend, connect, device},
@@ -1103,7 +1392,7 @@ mod tests {
     };
 
     /// Everyone connects until nothing new comes.
-    fn settle(server: &Server, devices: &mut [&mut Device]) -> Vec<Vec<Event>> {
+    pub(crate) fn settle(server: &Server, devices: &mut [&mut Device]) -> Vec<Vec<Event>> {
         let mut events = vec![Vec::new(); devices.len()];
         for _ in 0..8 {
             for (device, events) in devices.iter_mut().zip(events.iter_mut()) {
@@ -1134,7 +1423,7 @@ mod tests {
     const CEM: &str = "cem@chat.example.org";
 
     /// Ayla, the admin, makes a group with her contacts Berk and Cem, who are not each other's.
-    fn group_of_three(server: &Server) -> ([(tempfile::TempDir, Device); 3], [GroupRow; 3], ContactId) {
+    pub(crate) fn group_of_three(server: &Server) -> ([(tempfile::TempDir, Device); 3], [GroupRow; 3], ContactId) {
         let (dir_a, mut ayla) = device(server, "ayla");
         let (dir_b, mut berk) = device(server, "berk");
         let (dir_c, mut cem) = device(server, "cem");
@@ -1292,6 +1581,81 @@ mod tests {
         berk.send_group_text(&server, g_b, "tekrar hoş geldin").unwrap();
         settle(&server, &mut [&mut ayla, &mut berk, &mut cem]);
         assert_eq!(texts(&cem, g_c), [(BERK.to_owned(), "tekrar hoş geldin".to_owned())]);
+    }
+
+    #[test]
+    fn an_admin_deletes_the_group_for_everyone() {
+        let server = Server::new();
+        let ([(_a, mut ayla), (_b, mut berk), (_c, mut cem)], [g_a, g_b, g_c], _) = group_of_three(&server);
+        berk.send_group_text(&server, g_b, "silinecek").unwrap();
+        settle(&server, &mut [&mut ayla, &mut berk, &mut cem]);
+        assert!(matches!(berk.delete_group(&server, g_b), Err(DeviceError::NotAdmin)));
+        ayla.delete_group(&server, g_a).unwrap();
+        let events = settle(&server, &mut [&mut ayla, &mut berk, &mut cem]);
+        assert!(
+            events[1].contains(&Event::GroupDeleted { group: g_b }),
+            "{:?}",
+            events[1]
+        );
+        assert!(events[2].contains(&Event::GroupDeleted { group: g_c }));
+        for (device, group) in [(&ayla, g_a), (&berk, g_b), (&cem, g_c)] {
+            assert!(device.groups().unwrap().is_empty());
+            assert!(device.group_messages(group).unwrap().is_empty());
+            let epochs: i64 = device
+                .db
+                .query_row("SELECT count(*) FROM group_epochs", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(epochs, 0, "no keys left");
+        }
+        assert!(berk.send_group_text(&server, g_b, "kimse yok").is_err());
+    }
+
+    #[test]
+    fn two_admins_changing_one_epoch_end_on_one_roster() {
+        let server = Server::new();
+        let ([(_a, mut ayla), (_b, mut berk), (_c, mut cem)], [g_a, g_b, g_c], _) = group_of_three(&server);
+        let (_d, mut dan) = device(&server, "dan");
+        let (dan_in_berk, _) = befriend(&server, &mut berk, &mut dan);
+        ayla.set_admin(&server, g_a, BERK, true).unwrap();
+        settle(&server, &mut [&mut ayla, &mut berk, &mut cem]);
+        let admins = |device: &Device, group| -> Vec<String> {
+            let group = device.groups().unwrap().into_iter().find(|g| g.id == group).unwrap();
+            let mut admins: Vec<String> = group
+                .members
+                .into_iter()
+                .filter(|m| m.admin)
+                .map(|m| m.address)
+                .collect();
+            admins.sort();
+            admins
+        };
+        assert_eq!(admins(&cem, g_c), [AYLA, BERK]);
+
+        // At once, out of each other's reach: Ayla removes Cem, Berk adds Dan.
+        ayla.remove_from_group(&server, g_a, CEM).unwrap();
+        berk.add_to_group(&server, g_b, dan_in_berk).unwrap();
+        let events = settle(&server, &mut [&mut ayla, &mut berk, &mut cem, &mut dan]);
+        let g_d = events[3]
+            .iter()
+            .find_map(|e| match e {
+                Event::GroupJoined { group } => Some(*group),
+                _ => None,
+            })
+            .expect("Dan joined");
+        const DAN: &str = "dan@chat.example.org";
+        for (device, group) in [(&ayla, g_a), (&berk, g_b), (&dan, g_d)] {
+            assert_eq!(members(device, group), [AYLA, BERK, DAN]);
+        }
+        let epoch = |device: &Device, group: GroupRow| device.newest_epoch(group).unwrap().epoch;
+        assert_eq!(epoch(&ayla, g_a), epoch(&berk, g_b));
+        assert_eq!(epoch(&ayla, g_a), epoch(&dan, g_d));
+        assert!(cem.groups().unwrap()[0].gone);
+
+        dan.send_group_text(&server, g_d, "yeni geldim").unwrap();
+        settle(&server, &mut [&mut ayla, &mut berk, &mut cem, &mut dan]);
+        assert!(texts(&ayla, g_a).contains(&(DAN.to_owned(), "yeni geldim".to_owned())));
+        assert!(texts(&berk, g_b).contains(&(DAN.to_owned(), "yeni geldim".to_owned())));
+        assert!(texts(&cem, g_c).is_empty());
     }
 
     #[test]

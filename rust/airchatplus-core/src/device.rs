@@ -28,7 +28,6 @@ use crate::{
     account::{self, ClientError, Session, Transport},
     calls::CallRoom,
     mailbox::Event,
-    transfer::Transfer,
 };
 
 const DATABASE_FILE: &str = "airchatplus.db";
@@ -218,10 +217,63 @@ const MIGRATIONS: &[Migration] = &[
              remove_at INTEGER
          );",
     ),
+    // Groups deleted by an admin, remembered a while (§16.3); each epoch's update id and whether
+    // it was ours, for two updates of one epoch (§9.2); the epoch our group messages were sealed
+    // in; group mail of an epoch not held yet, kept to be tried again; group files (§16.4): a group
+    // message is a file when file_size is set, its content in the file store under the message's
+    // row negated; and files at the server (§18): uploads to make, with a token per recipient, and
+    // downloads to make. (Migration 4's relays table is no longer used: files left the relay.)
+    Migration::sql(
+        "ALTER TABLE groups ADD COLUMN deleted_at INTEGER;
+         ALTER TABLE group_epochs ADD COLUMN update_id BLOB;
+         ALTER TABLE group_epochs ADD COLUMN ours INTEGER NOT NULL DEFAULT 0;
+         ALTER TABLE group_messages ADD COLUMN epoch INTEGER;
+         CREATE TABLE held_mail (
+             id INTEGER PRIMARY KEY,
+             mail BLOB NOT NULL,
+             received_at INTEGER NOT NULL
+         );
+         ALTER TABLE group_messages ADD COLUMN file_size INTEGER;
+         ALTER TABLE group_messages ADD COLUMN file_sha256 BLOB;
+         ALTER TABLE group_messages ADD COLUMN mime TEXT;
+         ALTER TABLE group_messages ADD COLUMN file_name TEXT;
+         ALTER TABLE group_messages ADD COLUMN stored INTEGER NOT NULL DEFAULT 0;
+         ALTER TABLE group_messages ADD COLUMN failed INTEGER NOT NULL DEFAULT 0;
+         CREATE TABLE uploads (
+             id INTEGER PRIMARY KEY,
+             message INTEGER REFERENCES messages(id) ON DELETE CASCADE,
+             group_message INTEGER REFERENCES group_messages(id) ON DELETE CASCADE,
+             contact INTEGER REFERENCES contacts(id) ON DELETE CASCADE,
+             key BLOB NOT NULL,
+             file BLOB,
+             upload BLOB,
+             created_at INTEGER NOT NULL
+         );
+         CREATE TABLE upload_tokens (
+             upload INTEGER NOT NULL REFERENCES uploads(id) ON DELETE CASCADE,
+             member BLOB NOT NULL,
+             token BLOB NOT NULL,
+             PRIMARY KEY (upload, member)
+         );
+         CREATE TABLE downloads (
+             id INTEGER PRIMARY KEY,
+             message INTEGER REFERENCES messages(id) ON DELETE CASCADE,
+             group_message INTEGER REFERENCES group_messages(id) ON DELETE CASCADE,
+             server TEXT NOT NULL,
+             file BLOB NOT NULL,
+             token BLOB NOT NULL,
+             key BLOB NOT NULL,
+             created_at INTEGER NOT NULL
+         );",
+    ),
 ];
 
 /// Every table that belongs to the signed-in account; signing out empties them.
 const ACCOUNT_TABLES: &[&str] = &[
+    "downloads",
+    "upload_tokens",
+    "uploads",
+    "held_mail",
     "group_receipts",
     "group_messages",
     "group_outbox",
@@ -329,8 +381,6 @@ pub struct Device {
     pub(crate) own: Option<Own>,
     /// Files' content, encrypted at rest, by message row.
     pub(crate) files: FileStore,
-    /// Relay rooms with a link going on, by room.
-    pub(crate) transfers: HashMap<RoomId, Transfer>,
     /// The call logic (§8.5, §8.6), and the rooms of calls, by room.
     pub(crate) media: airchat_media::Media,
     pub(crate) calls: HashMap<RoomId, CallRoom>,
@@ -377,7 +427,6 @@ impl Device {
             db,
             own,
             files,
-            transfers: HashMap::new(),
             media: airchat_media::Media::default(),
             calls: HashMap::new(),
             call_events: Vec::new(),
@@ -428,13 +477,16 @@ impl Device {
     /// again makes a new identity (A-5).
     pub fn sign_out(&mut self, transport: &dyn Transport) -> Result<(), DeviceError> {
         let own = self.own.take().ok_or(DeviceError::NotSignedIn)?;
-        self.transfers.clear();
         self.calls.clear();
         self.media = airchat_media::Media::default();
         self.call_events.clear();
         self.call_frames.clear();
+        // Group files are kept under their row negated (§16.4).
         let files: Vec<i64> = {
-            let mut statement = self.db.prepare("SELECT id FROM messages WHERE file_size IS NOT NULL")?;
+            let mut statement = self.db.prepare(
+                "SELECT id FROM messages WHERE file_size IS NOT NULL
+                 UNION ALL SELECT -id FROM group_messages WHERE file_size IS NOT NULL",
+            )?;
             statement.query_map([], |row| row.get(0))?.collect::<Result<_, _>>()?
         };
         for file in files {

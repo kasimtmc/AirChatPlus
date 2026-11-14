@@ -95,4 +95,10 @@
     <string name="call_lost">Bağlantı koptu</string>
     <string name="call_needs_microphone">Aramalar için mikrofon gerekiyor.</string>
     <string name="error_busy">Zaten bir arama sürüyor.</string>
+    <string name="make_admin">Yönetici yap</string>
+    <string name="unmake_admin">Yöneticiliği al</string>
+    <string name="delete_group">Grubu sil</string>
+    <string name="delete_group_confirm">Grup ve mesajları bütün üyelerden silinir. Geri alınamaz.</string>
+    <string name="cancel">Vazgeç</string>
+    <string name="no_longer_available">Artık alınamaz</string>
 </resources>

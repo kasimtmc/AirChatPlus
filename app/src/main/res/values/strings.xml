@@ -96,4 +96,10 @@
     <string name="call_lost">Connection lost</string>
     <string name="call_needs_microphone">Calls need the microphone.</string>
     <string name="error_busy">A call is already on.</string>
+    <string name="make_admin">Make admin</string>
+    <string name="unmake_admin">Remove admin</string>
+    <string name="delete_group">Delete group</string>
+    <string name="delete_group_confirm">The group and its messages go for every member. This cannot be undone.</string>
+    <string name="cancel">Cancel</string>
+    <string name="no_longer_available">No longer available</string>
 </resources>

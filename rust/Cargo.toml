@@ -8,8 +8,8 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
-# The AirChat protocol, accounts included (§13), pinned to a release tag.
-airchat-protocol = { git = "https://github.com/kasimtmc/airchat-protocol", tag = "v0.5.1" }
+# The AirChat protocol, accounts included (§13): the airchat-protocol submodule, pinned to a tag.
+airchat-protocol = { path = "../external/airchat-protocol" }
 airchatplus-core = { path = "airchatplus-core" }
 thiserror = "2.0.21"
 uniffi = "0.32.2"
@@ -24,3 +24,8 @@ lto = true
 codegen-units = 1
 # Symbols are kept here on purpose: uniffi-bindgen reads its metadata from the built library.
 # The Android Gradle plugin strips the libraries when packaging the APK.
+
+# airchat-storage and airchat-media name the protocol by its repository; they take the submodule's
+# copy too, so the workspace has one protocol crate whatever tag they were built against.
+[patch."https://github.com/kasimtmc/airchat-protocol"]
+airchat-protocol = { path = "../external/airchat-protocol" }

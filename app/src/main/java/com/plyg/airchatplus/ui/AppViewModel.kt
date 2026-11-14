@@ -124,30 +124,61 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun sendFile(uri: Uri) {
         val contact = ui.value.chat ?: return
         act {
-            val resolver = getApplication<Application>().contentResolver
-            val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
-                if (it.moveToFirst()) it.getString(0) else null
-            } ?: "file"
-            val mime = resolver.getType(uri) ?: "application/octet-stream"
-            val bytes = resolver.openInputStream(uri)?.use { input ->
-                val out = java.io.ByteArrayOutputStream()
-                val buffer = ByteArray(64 * 1024)
-                while (true) {
-                    val read = input.read(buffer)
-                    if (read < 0) break
-                    out.write(buffer, 0, read)
-                    if (out.size() > MAX_FILE_BYTES) throw CoreException.InvalidMessage()
-                }
-                out.toByteArray()
-            } ?: return@act
+            val (name, mime, bytes) = readFile(uri) ?: return@act
             try {
-                core.device?.sendFile(core.transport, contact, bytes, mime, name.take(255))
+                core.device?.sendFile(core.transport, contact, bytes, mime, name)
             } finally {
                 bytes.fill(0)
             }
-            // Opens the file's relay room now, not at the next minute's look.
             core.refresh()
+            core.transferFiles()
         }
+    }
+
+    /** Sends the file at `uri` to the open group (at most 64 MiB). */
+    fun sendGroupFile(uri: Uri) {
+        val group = ui.value.group ?: return
+        act {
+            val (name, mime, bytes) = readFile(uri) ?: return@act
+            try {
+                core.device?.sendGroupFile(core.transport, group, bytes, mime, name)
+            } finally {
+                bytes.fill(0)
+            }
+            core.refresh()
+            core.transferFiles()
+        }
+    }
+
+    /** Writes a group file where the user chose. */
+    fun saveGroupFile(message: Long, uri: Uri) = act {
+        val bytes = core.device?.readGroupFile(message) ?: return@act
+        try {
+            getApplication<Application>().contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+        } finally {
+            bytes.fill(0)
+        }
+    }
+
+    /** A picked file's name, type and bytes, at most 64 MiB. */
+    private fun readFile(uri: Uri): Triple<String, String, ByteArray>? {
+        val resolver = getApplication<Application>().contentResolver
+        val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+            if (it.moveToFirst()) it.getString(0) else null
+        } ?: "file"
+        val mime = resolver.getType(uri) ?: "application/octet-stream"
+        val bytes = resolver.openInputStream(uri)?.use { input ->
+            val out = java.io.ByteArrayOutputStream()
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                out.write(buffer, 0, read)
+                if (out.size() > MAX_FILE_BYTES) throw CoreException.InvalidMessage()
+            }
+            out.toByteArray()
+        } ?: return null
+        return Triple(name.take(255), mime, bytes)
     }
 
     /** Writes a received file where the user chose; only then is it in clear outside the app. */
@@ -202,6 +233,23 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val group = ui.value.group ?: return
         act {
             core.device?.removeFromGroup(core.transport, group, address)
+            core.refresh()
+        }
+    }
+
+    fun setAdmin(address: String, admin: Boolean) {
+        val group = ui.value.group ?: return
+        act {
+            core.device?.setAdmin(core.transport, group, address, admin)
+            core.refresh()
+        }
+    }
+
+    fun deleteGroup() {
+        val group = ui.value.group ?: return
+        act {
+            core.device?.deleteGroup(core.transport, group)
+            ui.update { it.copy(group = null, groupMessages = emptyList()) }
             core.refresh()
         }
     }

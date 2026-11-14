@@ -23,3 +23,4 @@ rusqlite = { version = "0.42.0", features = ["bundled"] }
 # A real WebSocket client for the mailbox connection's tests.
 tokio-tungstenite = "0.30.0"
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+zeroize.workspace = true

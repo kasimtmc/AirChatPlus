@@ -52,6 +52,11 @@ impl Transport for Server {
         let source = IpAddr::V4(Ipv4Addr::new(192, 0, 2, self.source.get()));
         Ok(self.service.borrow_mut().handle(request, source, Instant::now(), TODAY))
     }
+
+    fn files(&self, request: &[u8]) -> Result<Vec<u8>, Unreachable> {
+        let source = IpAddr::V4(Ipv4Addr::new(192, 0, 2, self.source.get()));
+        Ok(self.service.borrow_mut().handle_file(request, source, Instant::now()))
+    }
 }
 
 /// A server nobody reaches.
@@ -59,6 +64,10 @@ pub struct Down;
 
 impl Transport for Down {
     fn exchange(&self, _: &[u8]) -> Result<Vec<u8>, Unreachable> {
+        Err(Unreachable)
+    }
+
+    fn files(&self, _: &[u8]) -> Result<Vec<u8>, Unreachable> {
         Err(Unreachable)
     }
 }

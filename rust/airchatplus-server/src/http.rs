@@ -13,6 +13,7 @@ use std::{
 
 use airchat_protocol::{
     account::Failure,
+    drop::{MAX_CHUNKS, SEALED_CHUNK_LEN},
     mail::{DeviceFrame, MAIL_SIZES, ServerFrame},
 };
 use axum::{
@@ -32,6 +33,8 @@ use crate::{relay::Rooms, service::Service, store::Waiting};
 
 /// The largest request: a deposit of the largest mail, with the header and the longest name.
 const MAX_BODY: usize = MAIL_SIZES[2] + 512;
+/// The largest upload: 64 MiB sealed, and its header (§18.2).
+const MAX_FILE_BODY: usize = MAX_CHUNKS as usize * SEALED_CHUNK_LEN + 64;
 /// The largest frame a device sends: its first, an `authorized` request.
 const MAX_DEVICE_FRAME: usize = 1024;
 /// The largest frame a relay passes on: a link record of a video part with room to spare (§6.4,
@@ -112,6 +115,7 @@ pub fn app(service: Service) -> Router {
         .route("/v1/mailbox", get(mailbox))
         .route("/v1/relay", get(relay))
         .layer(DefaultBodyLimit::max(MAX_BODY))
+        .route("/v1/files", post(files).layer(DefaultBodyLimit::max(MAX_FILE_BODY)))
         .with_state(shared)
 }
 
@@ -128,6 +132,18 @@ async fn account(
         .await
         .unwrap_or_default();
     shared.wake(changes);
+    ([(header::CONTENT_TYPE, "application/octet-stream")], answer)
+}
+
+async fn files(
+    State(shared): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    body: Bytes,
+) -> impl IntoResponse {
+    let answer = shared
+        .with_service(move |service| service.handle_file(&body, peer.ip(), Instant::now()))
+        .await
+        .unwrap_or_default();
     ([(header::CONTENT_TYPE, "application/octet-stream")], answer)
 }
 

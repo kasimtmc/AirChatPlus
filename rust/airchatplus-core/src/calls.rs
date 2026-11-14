@@ -212,10 +212,6 @@ impl Device {
         Ok(jobs)
     }
 
-    pub(crate) fn is_call_room(&self, room: &RoomId) -> bool {
-        self.calls.contains_key(room)
-    }
-
     /// The call's room is ready: the caller starts the link.
     pub(crate) fn call_ready(&mut self, room: &RoomId) -> Result<RelayStep, DeviceError> {
         let (contact, opener) = match self.calls.get(room) {

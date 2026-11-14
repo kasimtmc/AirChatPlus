@@ -31,6 +31,8 @@ uniffi::setup_scaffolding!();
 pub trait Transport: Send + Sync {
     /// POSTs `request` to the server's account endpoint and returns the body of the answer.
     fn post(&self, request: Vec<u8>) -> Result<Vec<u8>, NetworkError>;
+    /// POSTs `request` to the server's files endpoint (up to 64 MiB either way).
+    fn post_files(&self, request: Vec<u8>) -> Result<Vec<u8>, NetworkError>;
 }
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
@@ -50,6 +52,10 @@ struct Carrier(Arc<dyn Transport>);
 impl account::Transport for Carrier {
     fn exchange(&self, request: &[u8]) -> Result<Vec<u8>, Unreachable> {
         self.0.post(request.to_vec()).map_err(|_| Unreachable)
+    }
+
+    fn files(&self, request: &[u8]) -> Result<Vec<u8>, Unreachable> {
+        self.0.post_files(request.to_vec()).map_err(|_| Unreachable)
     }
 }
 
@@ -184,6 +190,8 @@ pub enum CoreEvent {
     },
     /// A relay room waits: open the rooms of `relays()`.
     RelayWanted,
+    /// A file waits at the server: run `transfer_files()`.
+    FilesWaiting,
     GroupJoined {
         group: i64,
     },
@@ -194,6 +202,15 @@ pub enum CoreEvent {
     /// Removed from a group, or it ended.
     GroupLeft {
         group: i64,
+    },
+    /// An admin deleted a group for everyone.
+    GroupDeleted {
+        group: i64,
+    },
+    /// A group file's content arrived whole.
+    GroupFileReceived {
+        group: i64,
+        message: i64,
     },
     GroupMessageReceived {
         group: i64,
@@ -287,9 +304,12 @@ impl CoreEvent {
             Event::MessageDelivered { contact, message } => Self::MessageDelivered { contact, message },
             Event::FileReceived { contact, message } => Self::FileReceived { contact, message },
             Event::RelayWanted => Self::RelayWanted,
+            Event::FilesWaiting => Self::FilesWaiting,
             Event::GroupJoined { group } => Self::GroupJoined { group },
             Event::GroupChanged { group } => Self::GroupChanged { group },
             Event::GroupLeft { group } => Self::GroupLeft { group },
+            Event::GroupDeleted { group } => Self::GroupDeleted { group },
+            Event::GroupFileReceived { group, message } => Self::GroupFileReceived { group, message },
             Event::GroupMessageReceived { group, message } => Self::GroupMessageReceived { group, message },
             Event::GroupMessageDelivered { group, message } => Self::GroupMessageDelivered { group, message },
             Event::SessionEnded => Self::SessionEnded,
@@ -504,6 +524,9 @@ pub struct GroupMessageRecord {
     pub stored_at: i64,
     /// For ours: the members that have it.
     pub received_by: Vec<String>,
+    pub file: Option<FileRecord>,
+    /// A file not delivered, or no longer to be had, within the 7 days.
+    pub failed: bool,
 }
 
 /// A relay room to open or join: connect to the relay endpoint and send `join`.
@@ -673,7 +696,8 @@ impl CoreDevice {
         Ok(self.lock().flush(&Carrier(transport))?)
     }
 
-    /// Sends a file (at most 64 MiB): offered in mail, carried over a relay within three hours.
+    /// Sends a file (at most 64 MiB): offered in mail; its content waits at the server, sealed, until
+    /// taken (at most 7 days). Then run `transfer_files()`.
     pub fn send_file(
         &self,
         transport: Arc<dyn Transport>,
@@ -799,12 +823,68 @@ impl CoreDevice {
         Ok(self.lock().remove_from_group(&Carrier(transport), group, &address)?)
     }
 
+    /// Makes a member an admin, or no longer one.
+    pub fn set_admin(
+        &self,
+        transport: Arc<dyn Transport>,
+        group: i64,
+        address: String,
+        admin: bool,
+    ) -> Result<(), CoreError> {
+        Ok(self.lock().set_admin(&Carrier(transport), group, &address, admin)?)
+    }
+
+    /// Deletes a group for every member (an admin only).
+    pub fn delete_group(&self, transport: Arc<dyn Transport>, group: i64) -> Result<(), CoreError> {
+        Ok(self.lock().delete_group(&Carrier(transport), group)?)
+    }
+
     pub fn leave_group(&self, transport: Arc<dyn Transport>, group: i64) -> Result<(), CoreError> {
         Ok(self.lock().leave_group(&Carrier(transport), group)?)
     }
 
     pub fn send_group_text(&self, transport: Arc<dyn Transport>, group: i64, text: String) -> Result<i64, CoreError> {
         Ok(self.lock().send_group_text(&Carrier(transport), group, &text)?)
+    }
+
+    /// Sends a file to a group (at most 64 MiB), uploaded once for every member. Then run
+    /// `transfer_files()`.
+    pub fn send_group_file(
+        &self,
+        transport: Arc<dyn Transport>,
+        group: i64,
+        bytes: Vec<u8>,
+        mime: String,
+        name: String,
+    ) -> Result<i64, CoreError> {
+        let bytes = Zeroizing::new(bytes);
+        Ok(self
+            .lock()
+            .send_group_file(&Carrier(transport), group, &bytes, &mime, &name)?)
+    }
+
+    /// Carries every upload and download waiting (§18), the device free while bytes travel; returns
+    /// what arrived. Run after sending a file, on `FilesWaiting`, and when the server is back.
+    pub fn transfer_files(&self, transport: Arc<dyn Transport>) -> Result<Vec<CoreEvent>, CoreError> {
+        let carrier = Carrier(transport);
+        let mut arrived = Vec::new();
+        loop {
+            let job = self.lock().next_upload(&carrier)?;
+            let Some(job) = job else { break };
+            let answer = carrier.0.post_files(job.request).map_err(|_| CoreError::Unreachable)?;
+            self.lock().uploaded(&carrier, job.upload, &answer)?;
+        }
+        loop {
+            let job = self.lock().next_download()?;
+            let Some(job) = job else { break };
+            let answer = Zeroizing::new(carrier.0.post_files(job.request).map_err(|_| CoreError::Unreachable)?);
+            arrived.extend(self.lock().downloaded(&carrier, job.download, &answer)?);
+        }
+        Ok(events(arrived))
+    }
+
+    pub fn read_group_file(&self, message: i64) -> Result<Vec<u8>, CoreError> {
+        Ok(self.lock().read_group_file(message)?.to_vec())
     }
 
     pub fn groups(&self) -> Result<Vec<GroupRecord>, CoreError> {
@@ -843,6 +923,13 @@ impl CoreDevice {
                 sent_at: m.sent_at,
                 stored_at: m.stored_at,
                 received_by: m.received_by,
+                file: m.file.map(|f| FileRecord {
+                    name: f.name,
+                    mime: f.mime,
+                    size: f.size,
+                    stored: f.stored,
+                }),
+                failed: m.failed,
             })
             .collect())
     }

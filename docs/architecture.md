@@ -47,7 +47,8 @@ AirChatPlus/
 | static_keys | the account's newest static key, signed by its identity key | lookups, contact requests (protocol §14.1) |
 | delivery_keys | the hash of the account's current delivery key (C-5) | refusing strangers' mail (§14.4) |
 | group_delivery_keys | hashes of up to 64 more delivery keys, one per group the account is in | refusing mail from outside a group (§16.2) |
-| mailbox | recipient, mail or contact request (padded ciphertext), arrived day | waiting until taken, ≤ 30 days (§14.5) |
+| mailbox | recipient, mail or contact request (padded ciphertext), arrived day | waiting until taken, ≤ 7 days (§14.5) |
+| files, file_tokens | a file's sealed content, its owner, length and day, the hashes of its recipients' download tokens | waiting until every recipient took it, ≤ 7 days; ≤ 1 GiB per account (§18) |
 | log | the transparency log's entries and signed heads | key transparency (F-4) |
 | limits | counters per account and per source, in memory, short-lived | rate limits |
 
@@ -166,11 +167,14 @@ delivery key, and the new parsers were fuzzed for 10 minutes each without a cras
 Stage 3, in progress:
 
 - **Relay (protocol §15):** rooms in the server's memory, met with a token from an invite in mail.
-- **Files (v0.4.0):** the offer goes in mail; the content goes live over a relay through a contact
-  link within three hours, then shows as not sent.
-- **Groups (v0.5.1, §16):** creating a group, adding and removing members, leaving (the last admin
+- **Files (v0.6.0, §18):** the offer goes in mail. The content is sealed under a key of its own,
+  uploaded once to the sender's server and taken by each recipient with its own token; the server
+  deletes it once all took it, or after 7 days. Mail waits 7 days too.
+- **Groups (v0.5.3, §16):** creating a group, adding and removing members, leaving (the last admin
   hands the group on), texts and signed receipts. Each group has its own delivery key, renewed when
-  someone is removed.
+  someone is removed. Admins can make others admins; two admins' changes to one epoch settle on one
+  roster. An admin can delete a group for everyone.
+- **Group files (§16.4):** uploaded once for the whole group, one token per member.
 
 - **Calls (§17.1):** 1:1 voice calls. The invite goes in mail; the callee's device joins the room
   at once and rings; AirChat's call records run over the link unchanged, through the shared
@@ -178,8 +182,12 @@ Stage 3, in progress:
   shows as a missed call.
 
 Verified in tests and on the emulator against the dev server and host peers. Not yet:
-- in groups: files, deleting a group, more than one admin, members on other servers;
+- in groups: members on other servers;
 - in calls: video, group calls, ringing while the app is in the background.
+
+`airchat-protocol` and `airchat-media` are submodules under `external/`, each pinned to a tag. A
+`[patch]` points every user of the protocol (the storage and media crates included) at the one
+copy, so a new protocol tag needs no new tags of the crates built on it.
 
 ## 6. Open questions (decided in the stage named)
 

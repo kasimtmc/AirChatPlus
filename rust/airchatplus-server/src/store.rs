@@ -1,7 +1,8 @@
 //! What the server keeps (docs/architecture.md §3), in SQLite: accounts and sessions, the names of
 //! deleted accounts while they wait to be free again, each account's newest static key and the hashes
-//! of its delivery keys, and the mail and requests waiting for it. Nothing about addresses, senders,
-//! times beyond the day, or anyone's contacts.
+//! of its delivery keys, the mail and requests waiting for it, and the sealed files it sent that are
+//! not taken yet. Nothing about addresses, senders, recipients, times beyond the day, or anyone's
+//! contacts.
 
 use std::path::Path;
 
@@ -104,7 +105,20 @@ impl Store {
                  body BLOB NOT NULL,
                  arrived_day INTEGER NOT NULL
              );
-             CREATE INDEX IF NOT EXISTS mailbox_by_name ON mailbox (name, id);",
+             CREATE INDEX IF NOT EXISTS mailbox_by_name ON mailbox (name, id);
+             CREATE TABLE IF NOT EXISTS files (
+                 id BLOB PRIMARY KEY,
+                 owner TEXT NOT NULL REFERENCES accounts(name) ON DELETE CASCADE,
+                 length INTEGER NOT NULL,
+                 upload_hash BLOB NOT NULL,
+                 stored_day INTEGER NOT NULL,
+                 content BLOB
+             );
+             CREATE TABLE IF NOT EXISTS file_tokens (
+                 file BLOB NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                 hash BLOB NOT NULL,
+                 PRIMARY KEY (file, hash)
+             );",
         )?;
         Ok(Self { db })
     }
@@ -356,8 +370,85 @@ impl Store {
         self.db
             .execute("DELETE FROM mailbox WHERE arrived_day < ?1", [before_day])?;
         self.db
+            .execute("DELETE FROM files WHERE stored_day < ?1", [before_day])?;
+        self.db
             .execute("DELETE FROM quarantine WHERE until_day < ?1", [today])?;
         Ok(())
+    }
+
+    /// Bytes of the account's files not taken yet (§18.2).
+    pub fn files_waiting(&self, owner: &str) -> rusqlite::Result<u64> {
+        let total: i64 = self.db.query_row(
+            "SELECT coalesce(sum(length), 0) FROM files WHERE owner = ?1",
+            [owner],
+            |row| row.get(0),
+        )?;
+        Ok(total.unsigned_abs())
+    }
+
+    /// Room for a file: its content comes with the upload.
+    pub fn insert_file(
+        &self,
+        id: &[u8; 16],
+        owner: &str,
+        length: u32,
+        upload_hash: &[u8; 32],
+        token_hashes: &[[u8; 32]],
+        today: i64,
+    ) -> rusqlite::Result<()> {
+        self.db.execute(
+            "INSERT INTO files (id, owner, length, upload_hash, stored_day) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![&id[..], owner, length, &upload_hash[..], today],
+        )?;
+        for hash in token_hashes {
+            self.db.execute(
+                "INSERT OR IGNORE INTO file_tokens (file, hash) VALUES (?1, ?2)",
+                params![&id[..], &hash[..]],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// A file's length, the hash of its upload token, and whether its content is here.
+    pub fn file(&self, id: &[u8; 16]) -> rusqlite::Result<Option<(u64, [u8; 32], bool)>> {
+        self.db
+            .query_row(
+                "SELECT length, upload_hash, content IS NOT NULL FROM files WHERE id = ?1",
+                [&id[..]],
+                |row| Ok((row.get::<_, i64>(0)?.unsigned_abs(), blob(row, 1)?, row.get(2)?)),
+            )
+            .optional()
+    }
+
+    pub fn put_file_content(&self, id: &[u8; 16], content: &[u8]) -> rusqlite::Result<()> {
+        self.db
+            .execute("UPDATE files SET content = ?2 WHERE id = ?1", params![&id[..], content])?;
+        Ok(())
+    }
+
+    /// A file's content, if it is here and `token_hash` is one of its tokens not spent.
+    pub fn file_content(&self, id: &[u8; 16], token_hash: &[u8; 32]) -> rusqlite::Result<Option<Vec<u8>>> {
+        self.db
+            .query_row(
+                "SELECT f.content FROM files f JOIN file_tokens t ON t.file = f.id
+                 WHERE f.id = ?1 AND t.hash = ?2 AND f.content IS NOT NULL",
+                params![&id[..], &token_hash[..]],
+                |row| row.get(0),
+            )
+            .optional()
+    }
+
+    /// Spends a token; the file goes with its last one. False if the token was not the file's.
+    pub fn take_file(&self, id: &[u8; 16], token_hash: &[u8; 32]) -> rusqlite::Result<bool> {
+        let spent = self.db.execute(
+            "DELETE FROM file_tokens WHERE file = ?1 AND hash = ?2",
+            params![&id[..], &token_hash[..]],
+        )?;
+        self.db.execute(
+            "DELETE FROM files WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM file_tokens WHERE file = ?1)",
+            [&id[..]],
+        )?;
+        Ok(spent > 0)
     }
 
     /// Deletes the account and its sessions at once, and holds its name until `until_day`.

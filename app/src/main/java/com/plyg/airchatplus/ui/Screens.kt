@@ -71,7 +71,9 @@ fun AppScreen(model: AppViewModel = viewModel()) {
         core.phase == Phase.NoPin || core.phase == Phase.Locked -> Page { PinScreen(core.phase == Phase.NoPin, ui, model) }
         core.phase == Phase.SignedOut -> Page { AccountScreen(ui, model) }
         ui.chat != null -> core.contacts.firstOrNull { it.id == ui.chat }?.let { ChatScreen(it, ui, model) }
-        ui.group != null -> core.groups.firstOrNull { it.id == ui.group }?.let { GroupScreen(it, core.contacts, ui, model) }
+        // A group deleted while open is gone from the list: back to the home screen then.
+        ui.group != null && core.groups.any { it.id == ui.group } ->
+            GroupScreen(core.groups.first { it.id == ui.group }, core.contacts, ui, model)
         else -> Page { HomeScreen(core, ui, model) }
     }
 }
@@ -278,6 +280,15 @@ private fun GroupScreen(group: GroupRecord, contacts: List<ContactRecord>, ui: U
     var text by remember { mutableStateOf("") }
     var showMembers by rememberSaveable { mutableStateOf(false) }
     val list = rememberLazyListState()
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let(model::sendGroupFile)
+    }
+    var saving by remember { mutableStateOf<Long?>(null) }
+    val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri ->
+        val message = saving
+        if (uri != null && message != null) model.saveGroupFile(message, uri)
+        saving = null
+    }
     val admin = group.members.any { it.me && it.admin }
     LaunchedEffect(ui.groupMessages.size) {
         if (ui.groupMessages.isNotEmpty()) list.animateScrollToItem(ui.groupMessages.size - 1)
@@ -309,6 +320,9 @@ private fun GroupScreen(group: GroupRecord, contacts: List<ContactRecord>, ui: U
                     }
                     Text(label, modifier = Modifier.weight(1f))
                     if (admin && !member.me) {
+                        TextButton(onClick = { model.setAdmin(member.address, !member.admin) }, enabled = !ui.busy) {
+                            Text(stringResource(if (member.admin) R.string.unmake_admin else R.string.make_admin))
+                        }
                         TextButton(onClick = { model.removeFromGroup(member.address) }, enabled = !ui.busy) {
                             Text(stringResource(R.string.remove))
                         }
@@ -323,6 +337,18 @@ private fun GroupScreen(group: GroupRecord, contacts: List<ContactRecord>, ui: U
                             Text(stringResource(R.string.add_to_group, contact.address))
                         }
                     }
+                var confirming by remember { mutableStateOf(false) }
+                if (!confirming) {
+                    TextButton(onClick = { confirming = true }, enabled = !ui.busy) {
+                        Text(stringResource(R.string.delete_group), color = MaterialTheme.colorScheme.error)
+                    }
+                } else {
+                    Text(stringResource(R.string.delete_group_confirm), style = MaterialTheme.typography.bodySmall)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = model::deleteGroup, enabled = !ui.busy) { Text(stringResource(R.string.delete_group)) }
+                        OutlinedButton(onClick = { confirming = false }) { Text(stringResource(R.string.cancel)) }
+                    }
+                }
             }
             HorizontalDivider()
         }
@@ -346,7 +372,24 @@ private fun GroupScreen(group: GroupRecord, contacts: List<ContactRecord>, ui: U
                     ) {
                         Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
                             if (!message.outgoing) Text(message.sender, style = MaterialTheme.typography.labelSmall)
-                            Text(message.text)
+                            val file = message.file
+                            if (file == null) {
+                                Text(message.text)
+                            } else {
+                                Text(file.name)
+                                Text(stringResource(R.string.file_size, file.size.toLong() / 1024 + 1), style = MaterialTheme.typography.labelSmall)
+                                val whole = file.stored >= file.size
+                                when {
+                                    !message.outgoing && whole -> TextButton(onClick = {
+                                        saving = message.id
+                                        save.launch(file.name)
+                                    }) { Text(stringResource(R.string.save)) }
+                                    !message.outgoing && message.failed ->
+                                        Text(stringResource(R.string.no_longer_available), style = MaterialTheme.typography.labelSmall)
+                                    !message.outgoing ->
+                                        Text(stringResource(R.string.receiving), style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
                             if (message.outgoing) {
                                 Text(
                                     if (message.receivedBy.isEmpty()) {
@@ -365,6 +408,9 @@ private fun GroupScreen(group: GroupRecord, contacts: List<ContactRecord>, ui: U
         Status(ui)
         if (!group.gone) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(onClick = { pick.launch(arrayOf("*/*")) }, enabled = !ui.busy) {
+                    Text(stringResource(R.string.attach))
+                }
                 OutlinedTextField(
                     value = text,
                     onValueChange = { text = it },
@@ -434,15 +480,18 @@ private fun ChatScreen(contact: ContactRecord, ui: UiState, model: AppViewModel)
                                 Text(file.name)
                                 Text(stringResource(R.string.file_size, file.size.toLong() / 1024 + 1), style = MaterialTheme.typography.labelSmall)
                             }
+                            // A file that came is whole once all of it is here (protocol §18).
+                            val whole = file != null && file.stored >= file.size
                             val status = when {
+                                message.failed && !message.outgoing -> R.string.no_longer_available
                                 message.failed -> R.string.not_sent
-                                file != null && !message.outgoing && !message.delivered -> R.string.receiving
+                                file != null && !message.outgoing && !whole -> R.string.receiving
                                 file != null && !message.outgoing -> null
                                 message.delivered -> R.string.delivered
                                 else -> R.string.sending
                             }
                             status?.let { Text(stringResource(it), style = MaterialTheme.typography.labelSmall) }
-                            if (file != null && !message.outgoing && message.delivered) {
+                            if (file != null && !message.outgoing && whole) {
                                 TextButton(onClick = {
                                     saving = message.id
                                     save.launch(file.name)

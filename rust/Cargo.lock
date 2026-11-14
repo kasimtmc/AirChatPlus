@@ -22,8 +22,7 @@ dependencies = [
 
 [[package]]
 name = "airchat-protocol"
-version = "0.5.1"
-source = "git+https://github.com/kasimtmc/airchat-protocol?tag=v0.5.1#8946cad38c6374fd9e77c7b469df45b537caf57b"
+version = "0.6.0"
 dependencies = [
  "argon2",
  "getrandom 0.4.3",
@@ -92,6 +91,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-tungstenite 0.30.0",
+ "zeroize",
 ]
 
 [[package]]

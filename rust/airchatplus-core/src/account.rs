@@ -18,10 +18,12 @@ use zeroize::Zeroizing;
 /// The shortest password, in characters (§13.2).
 pub const MIN_PASSWORD_CHARS: usize = 10;
 
-/// Carries one request to the server's account endpoint (an HTTPS `POST`) and returns the body of
-/// its answer.
+/// Carries one request to the server (an HTTPS `POST`) and returns the body of its answer.
 pub trait Transport {
+    /// To the account endpoint (§13, §14).
     fn exchange(&self, request: &[u8]) -> Result<Vec<u8>, Unreachable>;
+    /// To the files endpoint (§18).
+    fn files(&self, request: &[u8]) -> Result<Vec<u8>, Unreachable>;
 }
 
 /// The server could not be reached, or did not answer.
@@ -168,14 +170,19 @@ impl Session {
 
     /// One request on this session (§13.6): a fresh challenge, then the signed request.
     pub fn act(&self, transport: &dyn Transport, action: Action) -> Result<(), ClientError> {
+        match self.act_for(transport, action)? {
+            Answer::Done => Ok(()),
+            _ => Err(ClientError::Protocol),
+        }
+    }
+
+    /// An action on the session whose answer carries something (§13.6, §18.2).
+    pub fn act_for(&self, transport: &dyn Transport, action: Action) -> Result<Answer, ClientError> {
         let Answer::Challenge { nonce } = exchange(transport, &Request::ChallengeRequest)? else {
             return Err(ClientError::Protocol);
         };
         let request = Authorized::new(&self.identity, &self.server, self.token.clone(), nonce, action)?;
-        match exchange(transport, &Request::Authorized(request))? {
-            Answer::Done => Ok(()),
-            _ => Err(ClientError::Protocol),
-        }
+        exchange(transport, &Request::Authorized(request))
     }
 }
 

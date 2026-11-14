@@ -19,6 +19,7 @@ import com.plyg.airchatplus.mailbox.MailboxService
 import com.plyg.airchatplus.mailbox.Relays
 import java.io.File
 import java.net.URL
+import java.util.concurrent.Executors
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -51,6 +52,8 @@ class AppCore(private val context: Context) {
     private val mailbox = Mailbox(this, endpoint(BuildConfig.SERVER_URL, "mailbox"))
     private val relays = Relays(this, endpoint(BuildConfig.SERVER_URL, "relay"))
     val calls = Calls(context, this, relays)
+    /** Uploads and downloads of files at the server (protocol §18), one after another. */
+    private val transfers = Executors.newSingleThreadExecutor()
     private val state = MutableStateFlow(CoreState(if (deviceExists(dir) && pins.load() != null) Phase.Locked else Phase.NoPin))
     private val events = MutableSharedFlow<CoreEvent>(extraBufferCapacity = 64)
     val states: StateFlow<CoreState> = state.asStateFlow()
@@ -138,7 +141,18 @@ class AppCore(private val context: Context) {
 
     internal fun onConnected(connected: Boolean) {
         state.update { it.copy(connected = connected) }
-        if (connected) relays.sync()
+        if (connected) {
+            relays.sync()
+            transferFiles()
+        }
+    }
+
+    /** Carries the uploads and downloads waiting, off the caller's thread. */
+    fun transferFiles() = transfers.execute {
+        val device = device ?: return@execute
+        val arrived = runCatching { device.transferFiles(transport) }.getOrNull() ?: return@execute
+        if (arrived.isNotEmpty()) onEvents(arrived)
+        refresh()
     }
 
     internal fun onEvents(incoming: List<CoreEvent>) {
@@ -151,6 +165,7 @@ class AppCore(private val context: Context) {
         }
         if (list.isNotEmpty()) refresh()
         if (list.any { it is CoreEvent.RelayWanted }) relays.sync()
+        if (list.any { it is CoreEvent.FilesWaiting }) transferFiles()
         val noticed = incoming.any {
             it is CoreEvent.MessageReceived || it is CoreEvent.RequestReceived ||
                 it is CoreEvent.GroupMessageReceived || it is CoreEvent.GroupJoined ||
