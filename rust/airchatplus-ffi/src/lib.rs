@@ -9,7 +9,12 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
-use airchat_protocol::{crypto::pin::PinParams, group::GroupError};
+use airchat_media::{Event as MediaEvent, jitter};
+use airchat_protocol::{
+    chat::{EndReason, StreamId, VideoState},
+    crypto::pin::PinParams,
+    group::GroupError,
+};
 use airchat_storage::VaultError;
 use airchatplus_core::{
     account::{self, ClientError, Unreachable},
@@ -78,6 +83,8 @@ pub enum CoreError {
     Blocked,
     #[error("only an admin of the group may")]
     NotAdmin,
+    #[error("a call is on already")]
+    Busy,
     #[error("a group has 2 to 32 members")]
     GroupSize,
     #[error("not a valid name")]
@@ -139,6 +146,7 @@ impl From<DeviceError> for CoreError {
             DeviceError::InvalidMessage => Self::InvalidMessage,
             DeviceError::Blocked => Self::Blocked,
             DeviceError::NotAdmin => Self::NotAdmin,
+            DeviceError::Busy => Self::Busy,
             DeviceError::Group(GroupError::InvalidMembers) => Self::GroupSize,
             DeviceError::Group(GroupError::InvalidName) => Self::InvalidName,
             DeviceError::Group(_) => Self::Protocol,
@@ -196,13 +204,83 @@ pub enum CoreEvent {
         group: i64,
         message: i64,
     },
+    /// A contact calls: ring.
+    CallRinging {
+        call: Vec<u8>,
+        contact: i64,
+        video: bool,
+    },
+    /// Our call rings at the contact's.
+    CallReached {
+        call: Vec<u8>,
+    },
+    CallAccepted {
+        call: Vec<u8>,
+    },
+    CallEnded {
+        call: Vec<u8>,
+        reason: CallEndReason,
+    },
+    /// A 20 ms Opus packet of the contact's: into the call's jitter buffer.
+    CallAudio {
+        call: Vec<u8>,
+        seq: u32,
+        packet: Vec<u8>,
+    },
+    /// The contact's camera went on, off or paused.
+    CallCamera {
+        call: Vec<u8>,
+        state: Camera,
+    },
+    /// A whole frame of the contact's video: H.264, Annex B.
+    CallVideo {
+        call: Vec<u8>,
+        key: bool,
+        rotation: u8,
+        width: u16,
+        height: u16,
+        frame: Vec<u8>,
+    },
+    /// The contact cannot decode our video: make the next frame a key frame.
+    KeyFrameWanted {
+        call: Vec<u8>,
+    },
+    /// A contact called while this device could not ring.
+    CallMissed {
+        contact: i64,
+    },
     /// Signed in elsewhere or out: sign out here.
     SessionEnded,
 }
 
-impl From<Event> for CoreEvent {
-    fn from(event: Event) -> Self {
-        match event {
+#[derive(uniffi::Enum, Clone, Copy)]
+pub enum CallEndReason {
+    HungUp,
+    Declined,
+    Busy,
+    NotAllowed,
+    NoAnswer,
+    Lost,
+    Interrupted,
+}
+
+#[derive(uniffi::Enum, Clone, Copy)]
+pub enum Camera {
+    Off,
+    On,
+    Paused,
+}
+
+/// The core's events the platform handles; push-to-talk and group calls are not here yet.
+fn events(list: Vec<Event>) -> Vec<CoreEvent> {
+    list.into_iter().filter_map(CoreEvent::convert).collect()
+}
+
+impl CoreEvent {
+    fn convert(event: Event) -> Option<Self> {
+        Some(match event {
+            Event::Call(event) => return Self::call(event),
+            Event::CallMissed { contact } => Self::CallMissed { contact },
             Event::RequestReceived { request, address } => Self::RequestReceived { request, address },
             Event::ContactAdded { contact, address } => Self::ContactAdded { contact, address },
             Event::MessageReceived { contact, message } => Self::MessageReceived { contact, message },
@@ -215,6 +293,140 @@ impl From<Event> for CoreEvent {
             Event::GroupMessageReceived { group, message } => Self::GroupMessageReceived { group, message },
             Event::GroupMessageDelivered { group, message } => Self::GroupMessageDelivered { group, message },
             Event::SessionEnded => Self::SessionEnded,
+        })
+    }
+
+    fn call(event: MediaEvent) -> Option<Self> {
+        Some(match event {
+            MediaEvent::CallRinging { id, contact, video } => Self::CallRinging {
+                call: id.to_vec(),
+                contact,
+                video,
+            },
+            MediaEvent::CallReached { id } => Self::CallReached { call: id.to_vec() },
+            MediaEvent::CallAccepted { id } => Self::CallAccepted { call: id.to_vec() },
+            MediaEvent::CallEnded { id, reason } => Self::CallEnded {
+                call: id.to_vec(),
+                reason: match reason {
+                    EndReason::HungUp => CallEndReason::HungUp,
+                    EndReason::Declined => CallEndReason::Declined,
+                    EndReason::Busy => CallEndReason::Busy,
+                    EndReason::NotAllowed => CallEndReason::NotAllowed,
+                    EndReason::NoAnswer => CallEndReason::NoAnswer,
+                    EndReason::Lost => CallEndReason::Lost,
+                    EndReason::Interrupted => CallEndReason::Interrupted,
+                },
+            },
+            MediaEvent::Audio {
+                stream, seq, packet, ..
+            } => Self::CallAudio {
+                call: stream.to_vec(),
+                seq,
+                packet: packet.to_vec(),
+            },
+            MediaEvent::VideoStateChanged { id, state, .. } => Self::CallCamera {
+                call: id.to_vec(),
+                state: match state {
+                    VideoState::On => Camera::On,
+                    VideoState::Paused => Camera::Paused,
+                    _ => Camera::Off,
+                },
+            },
+            MediaEvent::Video {
+                stream,
+                key,
+                rotation,
+                width,
+                height,
+                frame,
+                ..
+            } => Self::CallVideo {
+                call: stream.to_vec(),
+                key,
+                rotation,
+                width,
+                height,
+                frame: frame.to_vec(),
+            },
+            MediaEvent::KeyFrameRequested { id } => Self::KeyFrameWanted { call: id.to_vec() },
+            _ => return None,
+        })
+    }
+}
+
+/// A frame for a relay room.
+#[derive(uniffi::Record)]
+pub struct RoomFrame {
+    pub room: Vec<u8>,
+    pub frame: Vec<u8>,
+}
+
+/// What a call wants done: frames to send in rooms, rooms to leave, and events.
+#[derive(uniffi::Record)]
+pub struct CallStep {
+    pub send: Vec<RoomFrame>,
+    pub close: Vec<Vec<u8>>,
+    pub events: Vec<CoreEvent>,
+}
+
+impl From<airchatplus_core::calls::CallStep> for CallStep {
+    fn from(step: airchatplus_core::calls::CallStep) -> Self {
+        Self {
+            send: step
+                .send
+                .into_iter()
+                .map(|(room, frame)| RoomFrame {
+                    room: room.to_vec(),
+                    frame,
+                })
+                .collect(),
+            close: step.close.into_iter().map(|room| room.to_vec()).collect(),
+            events: events(step.events),
+        }
+    }
+}
+
+fn stream(bytes: &[u8]) -> Result<StreamId, CoreError> {
+    bytes.try_into().map_err(|_| CoreError::NoSuch)
+}
+
+/// Puts a call's incoming audio back in order and paces it.
+#[derive(uniffi::Object)]
+pub struct JitterBuffer(Mutex<jitter::JitterBuffer>);
+
+#[derive(uniffi::Enum)]
+pub enum Playout {
+    /// Decode and play this packet.
+    Packet { data: Vec<u8> },
+    /// A packet is lost or late: conceal the gap.
+    Missing,
+    /// Nothing to play: play silence.
+    Silence,
+}
+
+#[uniffi::export]
+impl JitterBuffer {
+    /// Holds `target` packets before playing; beyond `max`, drops the oldest.
+    #[uniffi::constructor]
+    pub fn new(target: u32, max: u32) -> Arc<Self> {
+        Arc::new(Self(Mutex::new(jitter::JitterBuffer::new(
+            target as usize,
+            max as usize,
+        ))))
+    }
+
+    pub fn push(&self, seq: u32, packet: Vec<u8>) {
+        if let Ok(mut buffer) = self.0.lock() {
+            buffer.push(seq, Zeroizing::new(packet));
+        }
+    }
+
+    /// What to play for the next 20 ms frame.
+    pub fn pop(&self) -> Playout {
+        match self.0.lock().map(|mut buffer| buffer.pop()) {
+            Ok(jitter::Playout::Packet(packet)) => Playout::Packet { data: packet.to_vec() },
+            Ok(jitter::Playout::Missing) => Playout::Missing,
+            _ => Playout::Silence,
         }
     }
 }
@@ -314,7 +526,7 @@ impl From<airchatplus_core::transfer::RelayStep> for RelayStep {
         Self {
             send: step.send,
             done: step.done,
-            events: step.events.into_iter().map(CoreEvent::from).collect(),
+            events: events(step.events),
         }
     }
 }
@@ -430,7 +642,7 @@ impl CoreDevice {
         let outcome = self.lock().on_frame(&Carrier(transport), &frame)?;
         Ok(FrameResult {
             reply: outcome.reply,
-            events: outcome.events.into_iter().map(CoreEvent::from).collect(),
+            events: events(outcome.events),
             close: outcome.close,
         })
     }
@@ -509,6 +721,59 @@ impl CoreDevice {
         if let Ok(room) = self::room(&room) {
             self.lock().relay_closed(&room);
         }
+    }
+
+    /// Calls a contact; returns the call's id. Then open the rooms of `relays()`.
+    pub fn start_call(&self, transport: Arc<dyn Transport>, contact: i64, video: bool) -> Result<Vec<u8>, CoreError> {
+        Ok(self.lock().start_call(&Carrier(transport), contact, video)?.to_vec())
+    }
+
+    pub fn answer_call(&self, call: Vec<u8>) -> Result<CallStep, CoreError> {
+        Ok(self.lock().answer_call(stream(&call)?)?.into())
+    }
+
+    /// Hangs up, cancels or declines.
+    pub fn hang_up(&self, call: Vec<u8>) -> Result<CallStep, CoreError> {
+        Ok(self.lock().hang_up(stream(&call)?).into())
+    }
+
+    pub fn set_camera(&self, call: Vec<u8>, state: Camera) -> Result<CallStep, CoreError> {
+        let state = match state {
+            Camera::Off => VideoState::Off,
+            Camera::On => VideoState::On,
+            Camera::Paused => VideoState::Paused,
+        };
+        Ok(self.lock().set_camera(stream(&call)?, state)?.into())
+    }
+
+    /// A 20 ms Opus packet of the microphone.
+    pub fn call_audio(&self, call: Vec<u8>, packet: Vec<u8>) -> Result<CallStep, CoreError> {
+        Ok(self.lock().call_audio(stream(&call)?, &packet).into())
+    }
+
+    /// An encoded frame of the camera: H.264, Annex B.
+    pub fn call_video(
+        &self,
+        call: Vec<u8>,
+        key: bool,
+        rotation: u8,
+        width: u16,
+        height: u16,
+        frame: Vec<u8>,
+    ) -> Result<CallStep, CoreError> {
+        Ok(self
+            .lock()
+            .call_video(stream(&call)?, key, rotation, (width, height), &frame)?
+            .into())
+    }
+
+    pub fn request_key_frame(&self, call: Vec<u8>) -> Result<CallStep, CoreError> {
+        Ok(self.lock().request_key_frame(stream(&call)?)?.into())
+    }
+
+    /// Every second while a call is on.
+    pub fn call_tick(&self) -> CallStep {
+        self.lock().call_tick().into()
     }
 
     /// Makes a group of us, its admin, and `contacts`.

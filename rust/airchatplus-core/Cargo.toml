@@ -8,6 +8,8 @@ publish.workspace = true
 
 [dependencies]
 airchat-protocol.workspace = true
+# Calls (protocol §8.5, §8.6), shared with AirChat: the airchat-media submodule, pinned to a tag.
+airchat-media = { path = "../../external/airchat-media" }
 # The vault, the SQLCipher database and encrypted files, shared with AirChat.
 airchat-storage = { git = "https://github.com/kasimtmc/airchat-storage", tag = "v0.1.2" }
 # SQLCipher: the whole database file, including its structure, is encrypted (requirement S-2).

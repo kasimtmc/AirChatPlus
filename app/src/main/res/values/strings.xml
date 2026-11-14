@@ -83,4 +83,17 @@
     <string name="group_ended">You are no longer in this group.</string>
     <string name="error_not_admin">Only an admin of the group may do that.</string>
     <string name="error_group_size">A group has 2 to 32 members.</string>
+    <string name="call">Call</string>
+    <string name="calling">Calling…</string>
+    <string name="ringing_there">Ringing…</string>
+    <string name="incoming_call">Incoming call</string>
+    <string name="answer">Answer</string>
+    <string name="hang_up">Hang up</string>
+    <string name="call_ended">Call ended</string>
+    <string name="call_no_answer">No answer</string>
+    <string name="call_declined">Declined</string>
+    <string name="call_busy">Busy</string>
+    <string name="call_lost">Connection lost</string>
+    <string name="call_needs_microphone">Calls need the microphone.</string>
+    <string name="error_busy">A call is already on.</string>
 </resources>

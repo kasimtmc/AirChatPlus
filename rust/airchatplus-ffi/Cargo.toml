@@ -11,6 +11,8 @@ crate-type = ["cdylib", "lib"]
 
 [dependencies]
 airchat-protocol.workspace = true
+# The airchat-media submodule, pinned to a tag.
+airchat-media = { path = "../../external/airchat-media" }
 airchatplus-core.workspace = true
 airchat-storage = { git = "https://github.com/kasimtmc/airchat-storage", tag = "v0.1.2" }
 thiserror.workspace = true

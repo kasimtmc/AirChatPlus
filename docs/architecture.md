@@ -172,8 +172,14 @@ Stage 3, in progress:
   hands the group on), texts and signed receipts. Each group has its own delivery key, renewed when
   someone is removed.
 
-Verified in tests and on the emulator against the dev server and host peers. Not yet in groups:
-files, deleting a group, more than one admin, members on other servers. Calls come next.
+- **Calls (§17.1):** 1:1 voice calls. The invite goes in mail; the callee's device joins the room
+  at once and rings; AirChat's call records run over the link unchanged, through the shared
+  `airchat-media` (a submodule pinned to a tag, Rust and Android). An invite that never rings
+  shows as a missed call.
+
+Verified in tests and on the emulator against the dev server and host peers. Not yet:
+- in groups: files, deleting a group, more than one admin, members on other servers;
+- in calls: video, group calls, ringing while the app is in the background.
 
 ## 6. Open questions (decided in the stage named)
 

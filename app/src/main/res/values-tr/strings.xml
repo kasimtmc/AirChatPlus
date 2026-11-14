@@ -82,4 +82,17 @@
     <string name="group_ended">Artık bu grupta değilsiniz.</string>
     <string name="error_not_admin">Bunu yalnızca grubun yöneticisi yapabilir.</string>
     <string name="error_group_size">Bir grupta 2 ile 32 arası üye olur.</string>
+    <string name="call">Ara</string>
+    <string name="calling">Aranıyor…</string>
+    <string name="ringing_there">Çalıyor…</string>
+    <string name="incoming_call">Gelen arama</string>
+    <string name="answer">Cevapla</string>
+    <string name="hang_up">Kapat</string>
+    <string name="call_ended">Arama bitti</string>
+    <string name="call_no_answer">Cevap yok</string>
+    <string name="call_declined">Reddedildi</string>
+    <string name="call_busy">Meşgul</string>
+    <string name="call_lost">Bağlantı koptu</string>
+    <string name="call_needs_microphone">Aramalar için mikrofon gerekiyor.</string>
+    <string name="error_busy">Zaten bir arama sürüyor.</string>
 </resources>

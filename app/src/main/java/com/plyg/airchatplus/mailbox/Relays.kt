@@ -13,7 +13,8 @@ import okio.ByteString
 import okio.ByteString.Companion.toByteString
 
 /**
- * Relay rooms (protocol §15): one WebSocket per room the core wants to be in, for a file's content.
+ * Relay rooms (protocol §15): one WebSocket per room the core wants to be in, for a file's content
+ * or a call (§17).
  * The core runs the link; this only carries its frames, one at a time, in order.
  */
 class Relays(private val core: AppCore, private val url: String) {
@@ -40,6 +41,16 @@ class Relays(private val core: AppCore, private val url: String) {
             val socket = client.newWebSocket(Request.Builder().url(url).build(), Listener(job.room, job.join))
             open[key] = socket
         }
+    }
+
+    /** A frame a call wants sent in its room, in order with the room's other frames. */
+    fun send(room: ByteArray, frame: ByteArray) = worker.execute {
+        open[room.toHex()]?.send(frame.toByteString())
+    }
+
+    /** Leaves a room whose call ended, once what was queued for it is sent. */
+    fun close(room: ByteArray) = worker.execute {
+        open[room.toHex()]?.close(1000, null)
     }
 
     fun stopAll() {

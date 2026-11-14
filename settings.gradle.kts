@@ -24,3 +24,6 @@ dependencyResolutionManagement {
 
 rootProject.name = "AirChat+"
 include(":app")
+// Audio and video, shared with AirChat: the airchat-media submodule, pinned to a tag.
+include(":media")
+project(":media").projectDir = file("external/airchat-media/android")

@@ -66,6 +66,12 @@ pub enum Event {
     },
     /// A relay room waits: the platform should open the rooms of [`Device::relays`].
     RelayWanted,
+    /// A call's news: ringing, answered, ended, audio and video to play (§8.5, §8.6).
+    Call(airchat_media::Event),
+    /// A contact called while this device could not ring (§17.1).
+    CallMissed {
+        contact: ContactId,
+    },
     /// We were added to a group.
     GroupJoined {
         group: GroupRow,
@@ -714,6 +720,9 @@ impl Device {
                         message,
                     });
                 }
+            }
+            ChatMessage::RelayInvite(invite) if invite.purpose == airchat_protocol::relay::Purpose::Call => {
+                events.extend(self.take_call_invite(row.id, &invite));
             }
             ChatMessage::RelayInvite(invite) => {
                 self.take_invite(row.id, &invite)?;

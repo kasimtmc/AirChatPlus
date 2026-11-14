@@ -3,6 +3,7 @@ package com.plyg.airchatplus
 import android.content.Context
 import com.plyg.airchatplus.account.HttpTransport
 import com.plyg.airchatplus.account.PinStore
+import com.plyg.airchatplus.call.Calls
 import com.plyg.airchatplus.core.ContactRecord
 import com.plyg.airchatplus.core.CoreDevice
 import com.plyg.airchatplus.core.CoreEvent
@@ -49,6 +50,7 @@ class AppCore(private val context: Context) {
     private val dir = File(context.noBackupFilesDir, "core").apply { mkdirs() }.path
     private val mailbox = Mailbox(this, endpoint(BuildConfig.SERVER_URL, "mailbox"))
     private val relays = Relays(this, endpoint(BuildConfig.SERVER_URL, "relay"))
+    val calls = Calls(context, this, relays)
     private val state = MutableStateFlow(CoreState(if (deviceExists(dir) && pins.load() != null) Phase.Locked else Phase.NoPin))
     private val events = MutableSharedFlow<CoreEvent>(extraBufferCapacity = 64)
     val states: StateFlow<CoreState> = state.asStateFlow()
@@ -76,6 +78,7 @@ class AppCore(private val context: Context) {
     }
 
     fun lock() {
+        calls.stop()
         mailbox.stop()
         relays.stopAll()
         MailboxService.stop(context)
@@ -97,6 +100,7 @@ class AppCore(private val context: Context) {
     }
 
     fun signOut() {
+        calls.stop()
         mailbox.stop()
         relays.stopAll()
         MailboxService.stop(context)
@@ -137,7 +141,9 @@ class AppCore(private val context: Context) {
         if (connected) relays.sync()
     }
 
-    internal fun onEvents(list: List<CoreEvent>) {
+    internal fun onEvents(incoming: List<CoreEvent>) {
+        // A call's events (audio among them, 50 a second) go to the call, not to the screens.
+        val list = calls.take(incoming)
         if (list.any { it is CoreEvent.SessionEnded }) {
             // Signed in elsewhere: this device's account is over.
             runCatching { signOut() }
@@ -145,9 +151,10 @@ class AppCore(private val context: Context) {
         }
         if (list.isNotEmpty()) refresh()
         if (list.any { it is CoreEvent.RelayWanted }) relays.sync()
-        val noticed = list.any {
+        val noticed = incoming.any {
             it is CoreEvent.MessageReceived || it is CoreEvent.RequestReceived ||
-                it is CoreEvent.GroupMessageReceived || it is CoreEvent.GroupJoined
+                it is CoreEvent.GroupMessageReceived || it is CoreEvent.GroupJoined ||
+                it is CoreEvent.CallRinging || it is CoreEvent.CallMissed
         }
         if (!visible && noticed) {
             MailboxService.channels(context)

@@ -26,6 +26,8 @@ use zeroize::Zeroizing;
 
 use crate::{
     account::{self, ClientError, Session, Transport},
+    calls::CallRoom,
+    mailbox::Event,
     transfer::Transfer,
 };
 
@@ -266,6 +268,8 @@ pub enum DeviceError {
     Blocked,
     #[error("only an admin of the group may")]
     NotAdmin,
+    #[error("a call is on already")]
+    Busy,
     #[error(transparent)]
     Group(#[from] airchat_protocol::group::GroupError),
     #[error(transparent)]
@@ -327,6 +331,12 @@ pub struct Device {
     pub(crate) files: FileStore,
     /// Relay rooms with a link going on, by room.
     pub(crate) transfers: HashMap<RoomId, Transfer>,
+    /// The call logic (§8.5, §8.6), and the rooms of calls, by room.
+    pub(crate) media: airchat_media::Media,
+    pub(crate) calls: HashMap<RoomId, CallRoom>,
+    /// What calls did between two looks of the platform ([`Device::call_tick`]).
+    pub(crate) call_events: Vec<Event>,
+    pub(crate) call_frames: Vec<(RoomId, Vec<u8>)>,
 }
 
 impl Device {
@@ -348,15 +358,7 @@ impl Device {
         // Left by storage whose database is gone; unreadable without its key anyway.
         let _ = std::fs::remove_dir_all(dir.join(FILES_DIR));
         let files = FileStore::new(dir.join(FILES_DIR), &vault)?;
-        Ok((
-            Self {
-                db,
-                own: None,
-                files,
-                transfers: HashMap::new(),
-            },
-            record,
-        ))
+        Ok((Self::new(db, None, files), record))
     }
 
     pub fn unlock(dir: &Path, pin_record: &[u8], pin: &[u8]) -> Result<Self, DeviceError> {
@@ -367,12 +369,20 @@ impl Device {
         let db = database::open(&database_path(dir), &vault, MIGRATIONS)?;
         let own = load_own(&db)?;
         let files = FileStore::new(dir.join(FILES_DIR), &vault)?;
-        Ok(Self {
+        Ok(Self::new(db, own, files))
+    }
+
+    fn new(db: Connection, own: Option<Own>, files: FileStore) -> Self {
+        Self {
             db,
             own,
             files,
             transfers: HashMap::new(),
-        })
+            media: airchat_media::Media::default(),
+            calls: HashMap::new(),
+            call_events: Vec::new(),
+            call_frames: Vec::new(),
+        }
     }
 
     /// `name@server` while signed in.
@@ -419,6 +429,10 @@ impl Device {
     pub fn sign_out(&mut self, transport: &dyn Transport) -> Result<(), DeviceError> {
         let own = self.own.take().ok_or(DeviceError::NotSignedIn)?;
         self.transfers.clear();
+        self.calls.clear();
+        self.media = airchat_media::Media::default();
+        self.call_events.clear();
+        self.call_frames.clear();
         let files: Vec<i64> = {
             let mut statement = self.db.prepare("SELECT id FROM messages WHERE file_size IS NOT NULL")?;
             statement.query_map([], |row| row.get(0))?.collect::<Result<_, _>>()?

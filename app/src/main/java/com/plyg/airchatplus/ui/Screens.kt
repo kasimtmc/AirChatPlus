@@ -44,6 +44,14 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
+import com.plyg.airchatplus.call.CallPhase
+import com.plyg.airchatplus.call.CallUi
+import com.plyg.airchatplus.core.CallEndReason
+import kotlinx.coroutines.delay
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.plyg.airchatplus.Phase
@@ -57,7 +65,9 @@ import com.plyg.airchatplus.core.minPinLength
 fun AppScreen(model: AppViewModel = viewModel()) {
     val core by model.coreState.collectAsStateWithLifecycle()
     val ui by model.state.collectAsStateWithLifecycle()
+    val call by model.call.collectAsStateWithLifecycle()
     when {
+        call != null && core.phase == Phase.SignedIn -> call?.let { CallScreen(it, core.contacts, model) }
         core.phase == Phase.NoPin || core.phase == Phase.Locked -> Page { PinScreen(core.phase == Phase.NoPin, ui, model) }
         core.phase == Phase.SignedOut -> Page { AccountScreen(ui, model) }
         ui.chat != null -> core.contacts.firstOrNull { it.id == ui.chat }?.let { ChatScreen(it, ui, model) }
@@ -401,6 +411,7 @@ private fun ChatScreen(contact: ContactRecord, ui: UiState, model: AppViewModel)
         Row(verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = model::closeChat) { Text(stringResource(R.string.back)) }
             Text(contact.address, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+            CallButton(enabled = !ui.busy && !contact.blocked, onCall = model::call)
             TextButton(onClick = { model.setBlocked(contact.id, !contact.blocked) }, enabled = !ui.busy) {
                 Text(stringResource(if (contact.blocked) R.string.unblock else R.string.block))
             }
@@ -460,6 +471,83 @@ private fun ChatScreen(contact: ContactRecord, ui: UiState, model: AppViewModel)
                 },
                 enabled = !ui.busy && !contact.blocked && text.isNotBlank(),
             ) { Text(stringResource(R.string.send)) }
+        }
+    }
+}
+
+/** Asks for the microphone first, then calls. */
+@Composable
+private fun CallButton(enabled: Boolean, onCall: () -> Unit) {
+    val context = LocalContext.current
+    var refused by remember { mutableStateOf(false) }
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        refused = !granted
+        if (granted) onCall()
+    }
+    TextButton(
+        onClick = {
+            val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+            if (granted) onCall() else ask.launch(Manifest.permission.RECORD_AUDIO)
+        },
+        enabled = enabled,
+    ) { Text(stringResource(R.string.call)) }
+    if (refused) Text(stringResource(R.string.call_needs_microphone), color = MaterialTheme.colorScheme.error)
+}
+
+@Composable
+private fun CallScreen(call: CallUi, contacts: List<ContactRecord>, model: AppViewModel) {
+    val context = LocalContext.current
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) model.answer() else model.hangUp()
+    }
+    var now by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(call.phase) {
+        while (call.phase == CallPhase.Talking) {
+            now = System.currentTimeMillis()
+            delay(1000)
+        }
+    }
+    val address = contacts.firstOrNull { it.id == call.contact }?.address.orEmpty()
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .safeDrawingPadding()
+            .padding(32.dp),
+        verticalArrangement = Arrangement.spacedBy(24.dp, Alignment.CenterVertically),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text(address, style = MaterialTheme.typography.headlineSmall)
+        val status = when (call.phase) {
+            CallPhase.Calling -> stringResource(R.string.calling)
+            CallPhase.RingingThere -> stringResource(R.string.ringing_there)
+            CallPhase.RingingHere -> stringResource(R.string.incoming_call)
+            CallPhase.Talking -> {
+                val seconds = ((now - (call.answeredAt ?: now)) / 1000).coerceAtLeast(0)
+                "%d:%02d".format(seconds / 60, seconds % 60)
+            }
+            CallPhase.Ended -> stringResource(
+                when (call.ended) {
+                    CallEndReason.NO_ANSWER -> R.string.call_no_answer
+                    CallEndReason.DECLINED -> R.string.call_declined
+                    CallEndReason.BUSY -> R.string.call_busy
+                    CallEndReason.LOST -> R.string.call_lost
+                    else -> R.string.call_ended
+                },
+            )
+        }
+        Text(status, style = MaterialTheme.typography.titleMedium)
+        Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+            if (call.phase == CallPhase.RingingHere) {
+                Button(onClick = {
+                    val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                        PackageManager.PERMISSION_GRANTED
+                    if (granted) model.answer() else ask.launch(Manifest.permission.RECORD_AUDIO)
+                }) { Text(stringResource(R.string.answer)) }
+                OutlinedButton(onClick = model::hangUp) { Text(stringResource(R.string.decline)) }
+            } else if (call.phase != CallPhase.Ended) {
+                Button(onClick = model::hangUp) { Text(stringResource(R.string.hang_up)) }
+            }
         }
     }
 }

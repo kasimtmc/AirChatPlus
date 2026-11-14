@@ -147,6 +147,7 @@ impl Device {
 
     pub(crate) fn relays_at(&mut self, now: i64) -> Result<Vec<RelayJob>, DeviceError> {
         self.expire_files(now)?;
+        let calls = self.call_jobs()?;
         let rows: Vec<RelayRow> = {
             let mut statement = self.db.prepare(
                 "SELECT relays.room, relays.token, relays.opener, messages.sent_at FROM relays
@@ -178,6 +179,7 @@ impl Device {
                 join: join.encode(),
             });
         }
+        jobs.extend(calls);
         Ok(jobs)
     }
 
@@ -193,6 +195,9 @@ impl Device {
 
     /// The relay said *ready*: the sender starts the link (message 1).
     pub fn relay_ready(&mut self, room: &RoomId) -> Result<RelayStep, DeviceError> {
+        if self.is_call_room(room) {
+            return self.call_ready(room);
+        }
         let Some((contact, message, opener)) = self.relay_row(room)? else {
             return Ok(RelayStep {
                 done: true,
@@ -202,13 +207,7 @@ impl Device {
         let message_id = self.message_id(message)?;
         let mut step = RelayStep::default();
         let phase = if opener {
-            let own = self.own()?;
-            let peer = self.peer(contact)?;
-            let me = own.session.identity.public();
-            let local = self.local_keys(0)?;
-            let tag_key = TagKey::derive(&peer.psk, &me, &peer.identity)?;
-            let tag = tag_key.tag(epoch_at((now_ms() / 1000) as u64), &random::array()?);
-            let (initiator, first) = Initiator::start(&local, &remote(&peer), &tag)?;
+            let (initiator, first) = self.start_link(contact)?;
             step.send.push(first);
             Phase::Initiated(initiator)
         } else {
@@ -230,6 +229,9 @@ impl Device {
 
     /// A frame the relay passed on from the other end.
     pub fn relay_frame(&mut self, room: &RoomId, frame: &[u8]) -> Result<RelayStep, DeviceError> {
+        if self.is_call_room(room) {
+            return self.call_frame(room, frame);
+        }
         let Some(transfer) = self.transfers.remove(room) else {
             return Ok(RelayStep {
                 done: true,
@@ -253,6 +255,7 @@ impl Device {
 
     /// The relay connection ended: whatever went on in the room stops; it may be opened again.
     pub fn relay_closed(&mut self, room: &RoomId) {
+        self.call_closed(room);
         self.transfers.remove(room);
     }
 
@@ -263,28 +266,14 @@ impl Device {
         step: &mut RelayStep,
     ) -> Result<Option<Transfer>, DeviceError> {
         let Transfer { info, phase } = transfer;
-        let peer = self.peer(info.contact)?;
         let phase = match phase {
             Phase::Initiated(initiator) => {
-                let local = self.local_keys(0)?;
-                let (established, third) = initiator.finish(&local, frame, &[])?;
+                let (session, third) = self.finish_link(initiator, frame)?;
                 step.send.push(third);
-                Phase::Open {
-                    session: established.session,
-                    received: 0,
-                }
+                Phase::Open { session, received: 0 }
             }
             Phase::Waiting => {
-                // Our static key the sender used may be one of our older ones.
-                let mut responded = None;
-                for index in 0..self.own()?.static_keys.len() {
-                    let local = self.local_keys(index)?;
-                    if let Ok(answer) = Responder::respond(&local, &remote(&peer), frame, &[]) {
-                        responded = Some(answer);
-                        break;
-                    }
-                }
-                let (responder, second) = responded.ok_or(DeviceError::NoSuch)?;
+                let (responder, second) = self.answer_link(info.contact, frame)?;
                 step.send.push(second);
                 Phase::Responded(responder)
             }
@@ -602,6 +591,33 @@ impl Device {
     }
 
     /// Our link keys with our static key number `index`, newest first.
+    /// Message 1 of a contact link over a relay room (§15.3), as its initiator.
+    pub(crate) fn start_link(&self, contact: ContactId) -> Result<(Initiator, Vec<u8>), DeviceError> {
+        let peer = self.peer(contact)?;
+        let me = self.own()?.session.identity.public();
+        let tag_key = TagKey::derive(&peer.psk, &me, &peer.identity)?;
+        let tag = tag_key.tag(epoch_at((now_ms() / 1000) as u64), &random::array()?);
+        Ok(Initiator::start(&self.local_keys(0)?, &remote(&peer), &tag)?)
+    }
+
+    /// Message 3, from the responder's message 2: the link session.
+    pub(crate) fn finish_link(&self, initiator: Initiator, frame: &[u8]) -> Result<(Session, Vec<u8>), DeviceError> {
+        let (established, third) = initiator.finish(&self.local_keys(0)?, frame, &[])?;
+        Ok((established.session, third))
+    }
+
+    /// Message 2, from the initiator's message 1.
+    pub(crate) fn answer_link(&self, contact: ContactId, frame: &[u8]) -> Result<(Responder, Vec<u8>), DeviceError> {
+        let peer = self.peer(contact)?;
+        // Our static key the initiator used may be one of our older ones.
+        for index in 0..self.own()?.static_keys.len() {
+            if let Ok(answer) = Responder::respond(&self.local_keys(index)?, &remote(&peer), frame, &[]) {
+                return Ok(answer);
+            }
+        }
+        Err(DeviceError::NoSuch)
+    }
+
     fn local_keys(&self, index: usize) -> Result<LocalKeys, DeviceError> {
         let own = self.own()?;
         let (_, key) = own.static_keys.get(index).ok_or(DeviceError::NoSuch)?;

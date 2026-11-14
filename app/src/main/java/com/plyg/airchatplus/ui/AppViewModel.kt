@@ -8,6 +8,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.plyg.airchatplus.AirChatPlusApp
 import com.plyg.airchatplus.CoreState
+import com.plyg.airchatplus.call.CallUi
 import com.plyg.airchatplus.R
 import com.plyg.airchatplus.core.CoreException
 import com.plyg.airchatplus.core.GroupMessageRecord
@@ -44,6 +45,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val coreState: StateFlow<CoreState> = core.states
     private val ui = MutableStateFlow(UiState())
     val state: StateFlow<UiState> = ui.asStateFlow()
+    val call: StateFlow<CallUi?> = core.calls.states
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
@@ -158,6 +160,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** Calls the open conversation's contact (the microphone permission is granted by then). */
+    fun call() {
+        val contact = ui.value.chat ?: return
+        core.calls.start(contact)
+    }
+
+    fun answer() = core.calls.answer()
+
+    fun hangUp() = core.calls.hangUp()
+
     fun createGroup(name: String, contacts: List<Long>) = act {
         core.device?.createGroup(core.transport, name.trim(), contacts)
         core.refresh()
@@ -250,6 +262,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         is CoreException.Blocked -> Message(R.string.error_blocked)
         is CoreException.NotAdmin -> Message(R.string.error_not_admin)
         is CoreException.GroupSize -> Message(R.string.error_group_size)
+        is CoreException.Busy -> Message(R.string.error_busy)
         else -> Message(R.string.error_other)
     }
 }
