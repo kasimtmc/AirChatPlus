@@ -1,0 +1,150 @@
+# AirChat+ — Architecture
+
+Status: **draft v0.1** (2026-11-14), stage 0. The design before code: what runs where, what each
+part knows, the flows, and the stages, each released only past its gate. Requirements:
+[requirements.md](requirements.md); threats: [threat-model.md](threat-model.md).
+
+## 1. Principles
+
+- **The server is a mailbox and a relay, not a party.** It stores what waits, passes on what flows,
+  and is never needed for secrecy or authenticity (threat model §3).
+- **The device decides.** Keys are made, kept and checked on the device; the server's answers about
+  keys are checked against the transparency log and, best, against verification in person.
+- **Reuse what is proven.** AirChat's protocol (`airchat-protocol`: identities, X-Wing, link
+  handshake §6, envelopes §10.3, prekeys §10.7, groups §9) and its formal models carry over; the new
+  parts are accounts, mailboxes, delivery proofs, the relay and key transparency.
+
+## 2. Components
+
+```
+AirChatPlus/
+├── rust/
+│   ├── airchatplus-core/    Client: storage (SQLCipher), contacts, groups, sending and receiving
+│   ├── airchatplus-server/  The server: accounts, mailboxes, relay, transparency log (AGPL)
+│   ├── airchatplus-ffi/     UniFFI interface to Kotlin
+│   └── fuzz/                Fuzz targets: every parser, client and server
+├── app/                     Android client (Compose)
+└── docs/
+```
+
+- `airchat-protocol` is a dependency, pinned to a tag of
+  [kasimtmc/airchat-protocol](https://github.com/kasimtmc/airchat-protocol). New formats are written
+  into its specification (a part of their own) and implemented there, so AirChat and AirChat+ share
+  one audited crate.
+- Much of AirChat's `airchat-core` (encrypted storage, contacts, groups, the key hierarchy) suits the
+  client too. Stage 1 decides whether to move the shared part into a crate both use, or start
+  `airchatplus-core` from a copy; a copy drifts, so a shared crate is preferred.
+- The server: Rust, tokio, axum or hyper, rustls; **SQLite** (one file, easy to run anywhere,
+  enough for a server of thousands). A setup guide and a container image make a private, log-free
+  server the default.
+
+## 3. What the server holds
+
+| Table | Holds | Why |
+|---|---|---|
+| accounts | username, identity public key, auth salt and parameters, slow hash of the auth key, created | sign-in, lookup |
+| sessions | hash of the session token, the device key it is bound to, last used day | staying signed in |
+| prekeys | signed static key, one-time prekeys (public) | sealing to an offline device |
+| access | the hash of the account's current delivery key (C-5) | refusing strangers' envelopes |
+| mailbox | recipient, envelope (padded ciphertext), arrived day | waiting until taken, ≤ 30 days |
+| requests | recipient, contact request (sealed), arrived day | adding by username |
+| log | the transparency log's entries and signed heads | key transparency (F-4) |
+| limits | counters per account and per source, in memory, short-lived | rate limits |
+
+Not held, ever: IP addresses past the request, senders, contact lists, groups, delivered envelopes,
+access logs. Times are kept to the day where a time is needed at all.
+
+## 4. Flows
+
+### 4.1 Register and sign in (A-1 to A-7)
+
+1. **Register.** The device makes its identity key and a random salt, derives
+   `root = Argon2id(password, salt)` and `auth_key = HKDF(root, "AirChat+ v1 auth")`, and sends
+   username, salt, parameters, `auth_key`, its identity public key, its signed static key and
+   prekeys, all signed by the identity key. The server stores `Argon2id(auth_key, server salt)` (a
+   slow hash on its side too, so a stolen table needs both costs per guess).
+2. **Sign in.** `prelogin(username)` returns salt and parameters, or for an unknown name a fake salt
+   (HMAC of the name under a server secret). The device derives `auth_key`, signs a fresh server
+   challenge with its identity key, and gets a session token (random, 32 bytes; the server keeps its
+   hash). On a new device the identity key is new: the server replaces the account's key (A-5),
+   signs out the old device, and appends the change to the transparency log.
+3. **Connect.** Each connection (TLS) proves the session token and signs a challenge with the
+   identity key. Over it the server pushes "something waits" (N-1) and hands over the mailbox.
+
+The password itself never leaves the device; `root` is used for nothing else, and the app lock (A-9)
+is separate.
+
+### 4.2 Add a contact (C-1 to C-3)
+
+1. **By username:** the device asks `server/lookup(username)` over a connection not signed in, and
+   checks the answer (identity key, signed static key) against the server's transparency log (F-4).
+2. It leaves a **contact request** in the requests table: sealed to the static key, carrying its own
+   username and keys, and the first message of an asynchronous pairing.
+3. The other accepts; both derive a **pairing secret** (as AirChat §4.6, asynchronously, with
+   X-Wing to each other's static keys and signatures by identity keys). From it come everything per
+   contact: tag keys for envelopes (AirChat §10.3) and safety number for verification.
+4. **In person or QR:** AirChat's pairing (§4.4, §4.5) over a server relay or locally, giving the
+   same pairing secret and a verified contact at once.
+5. On accepting, each sends the other its **delivery key** (C-5), inside the encrypted channel.
+
+### 4.3 Send and receive (M-2 to M-5)
+
+1. The sender seals the message as an AirChat envelope to a one-time prekey of the recipient (fetched
+   from the recipient's server, anonymously, with the delivery key) or to its static key, with the
+   tag only the recipient recognises; pads it (M-4).
+2. It opens a connection **not signed in** to the recipient's server (also when it is its own) and
+   deposits `(recipient username, delivery proof, envelope)`. The server checks the proof against
+   the account's delivery key hash and stores the envelope. It learns the recipient, not the sender.
+3. The recipient's device, connected (4.1), is told something waits, takes it, acknowledges; the
+   server deletes it. The device opens it with the tag, prekey and pairing secret, and sends its
+   acknowledgement back the same way, sealed.
+
+### 4.4 Groups (M-6)
+
+AirChat's groups (§9): epoch keys, admins, rosters. A group message is sealed once under the epoch
+key and deposited once per member (to each member's server, each with that member's delivery
+proof). Group updates likewise. Fan-out by the sender keeps servers ignorant of groups.
+
+### 4.5 Calls (M-7)
+
+The caller sends an invitation as a message; it names a relay session (random) on the caller's
+server. Both connect to the relay, not signed in, with a proof derived from the invitation; the
+relay pairs them and passes bytes. Over it they run AirChat's link handshake (§6) and its call
+records (§8.5, §8.6). The relay sees two connections, their timing and volume, never content or
+accounts; each end sees only the relay.
+
+### 4.6 Federation (F-1 to F-5)
+
+- `username@server` names an account; `server` is a domain whose `/.well-known/airchatplus` says
+  where its API is. TLS reaches it; nothing depends on TLS for secrecy.
+- Servers never talk to each other: every cross-server action is a device talking to the other
+  server, not signed in (4.2, 4.3, 4.5).
+- **Key transparency:** each server keeps an append-only Merkle log of `(username, identity key,
+  time)` and signs its head. A client checks every key it is given against the log (inclusion
+  proof), and checks that heads it sees are consistent with the heads its contacts saw (exchanged
+  inside their encrypted conversations) and with a few independent witnesses. Details are stage 4's
+  design.
+
+## 5. Stages and gates
+
+Each stage is released only past its gate. If a gate cannot be passed safely, the step is dropped or
+changed (V-3).
+
+| # | Work | Gate |
+|---|---|---|
+| 0 | These documents: requirements, threat model, architecture; open questions listed | No server learns content, senders, contacts or passwords in any flow above |
+| 1 | Accounts: protocol additions written into `airchat-protocol`'s spec; server: register, prelogin, sign in, sessions, limits; client core and a minimal Android app that registers and signs in; shared-core decision (§2) | Tests: the password never leaves the device; unknown and known usernames get answers of one shape; limits hold; the server's database after sign-ins holds only §3 |
+| 2 | One server, 1:1 messages: prekeys, delivery keys, contact requests, deposit, mailbox, acknowledgements, the persistent connection; Android chat | A Tamarin model of asynchronous pairing and sealed delivery (secrecy, authenticity, sender hidden from the server); the server's database after traffic holds only waiting ciphertext and public keys; fuzzing of every new parser |
+| 3 | Groups, files, calls through the relay | Models and fuzzing for the relay and group delivery; a call through the relay shows neither end the other's IP address |
+| 4 | Federation: domains, discovery, cross-server delivery, key transparency | A federation threat model and a formal model of key transparency; a test where a server lies about a key and the client notices. **If not passed: one official server (F-5).** |
+| 5 | Hardening: long fuzzing, independent audit, reproducible builds, optional Tor, multi-device | The audit |
+
+## 6. Open questions (decided in the stage named)
+
+1. Shared core crate with AirChat, or a copy (stage 1).
+2. Argon2id parameters on phones (memory, time) against sign-in delay (stage 1).
+3. Delivery proofs: one key per account shared with all contacts, renewed on blocking, or per-contact
+   proofs that do not reveal the number of contacts (stage 2; threat model §7.4).
+4. Username rules and the quarantine after deletion (stage 1).
+5. Key transparency: log structure, witnesses, what the client shows on a mismatch (stage 4).
+6. The persistent connection's battery cost, and a power-saving mode (stage 2).
