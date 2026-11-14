@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- AirChat's icon, for now. Inside the 66 dp safe zone. -->
+<!-- AirChat's bubble of three linked devices, the top one carrying the plus. Inside the 66 dp safe zone. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
@@ -10,11 +10,17 @@
         android:pathData="M37,32H71A7,7 0,0 1,78 39V63A7,7 0,0 1,71 70H52L40,80V70H37A7,7 0,0 1,30 63V39A7,7 0,0 1,37 32Z" />
     <path
         android:fillColor="#FF84CFFF"
-        android:pathData="M52.48,45.99L46.02,55.67L43.52,54.01L49.98,44.33Z M58.02,44.33L64.48,54.01L61.98,55.67L55.52,45.99Z M47,57.5H61V60.5H47Z" />
+        android:pathData="M48.93,45.56L43.73,53.57L46.25,55.20L51.45,47.19Z M56.55,47.19L61.75,55.20L64.27,53.57L59.07,45.56Z M47.5,57.5H60.5V60.5H47.5Z" />
     <path
-        android:fillColor="#FF00658E"
-        android:pathData="M49,41a5,5 0,1 0,10 0a5,5 0,1 0,-10 0Z M37,59a5,5 0,1 0,10 0a5,5 0,1 0,-10 0Z" />
+        android:fillColor="#FF3949AB"
+        android:pathData="M47.5,40.5a6.5,6.5 0,1 0,13 0a6.5,6.5 0,1 0,-13 0Z" />
     <path
-        android:fillColor="#FF1D9E75"
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M53,36.5H55V39.5H58V41.5H55V44.5H53V41.5H50V39.5H53Z" />
+    <path
+        android:fillColor="#FF0277BD"
+        android:pathData="M37,59a5,5 0,1 0,10 0a5,5 0,1 0,-10 0Z" />
+    <path
+        android:fillColor="#FF26A69A"
         android:pathData="M61,59a5,5 0,1 0,10 0a5,5 0,1 0,-10 0Z" />
 </vector>
