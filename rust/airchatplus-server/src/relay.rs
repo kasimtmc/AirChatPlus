@@ -1,0 +1,195 @@
+//! Relay rooms (protocol §15.2), in memory only: members join with the room's token, wait until
+//! all are there, then every frame one sends goes to the others, unchanged. Nothing is stored and
+//! nothing is logged; a room is gone when it closes.
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
+};
+
+use airchat_protocol::relay::{Join, JoinAnswer, RoomId};
+use axum::extract::ws::{Message, WebSocket};
+use tokio::{
+    sync::{mpsc, watch},
+    time::Instant,
+};
+
+/// How long a device has to send its join.
+const JOIN_TIMEOUT: Duration = Duration::from_secs(30);
+/// A room lives at most this long once open.
+const MAX_LIFETIME: Duration = Duration::from_secs(6 * 3600);
+/// Frames waiting for a slow member; beyond it the sender waits.
+const BACKLOG: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    Waiting,
+    Ready,
+    Closed,
+}
+
+struct Room {
+    join: Join,
+    deadline: Instant,
+    members: Vec<(u64, mpsc::Sender<Message>)>,
+    state: watch::Sender<State>,
+}
+
+/// Every open room, by its id.
+#[derive(Clone, Default)]
+pub struct Rooms(Arc<Mutex<(u64, HashMap<RoomId, Room>)>>);
+
+impl Rooms {
+    fn lock(&self) -> MutexGuard<'_, (u64, HashMap<RoomId, Room>)> {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Takes a place in the room `join` names: this member's id, its inbox, and the room's state;
+    /// or `None` if the join is refused.
+    fn enter(&self, join: Join) -> Option<(u64, mpsc::Receiver<Message>, watch::Receiver<State>)> {
+        let mut guard = self.lock();
+        let (next, rooms) = &mut *guard;
+        *next += 1;
+        let me = *next;
+        let (inbox_in, inbox) = mpsc::channel(BACKLOG);
+        let room = match rooms.get_mut(&join.room) {
+            None => {
+                let wait = Duration::from_secs(u64::from(join.wait_minutes) * 60);
+                let (state, _) = watch::channel(State::Waiting);
+                rooms.insert(
+                    join.room,
+                    Room {
+                        deadline: Instant::now() + wait,
+                        join: join.clone(),
+                        members: Vec::new(),
+                        state,
+                    },
+                );
+                rooms.get_mut(&join.room).expect("just inserted")
+            }
+            Some(room) => {
+                let full = room.members.len() >= usize::from(room.join.size);
+                if !room.join.matches(&join) || full || *room.state.borrow() != State::Waiting {
+                    return None;
+                }
+                room
+            }
+        };
+        room.members.push((me, inbox_in));
+        if room.members.len() == usize::from(room.join.size) {
+            room.state.send_replace(State::Ready);
+        }
+        Some((me, inbox, room.state.subscribe()))
+    }
+
+    fn deadline(&self, room: &RoomId) -> Option<Instant> {
+        self.lock().1.get(room).map(|room| room.deadline)
+    }
+
+    /// The other members' inboxes.
+    fn others(&self, room: &RoomId, me: u64) -> Vec<mpsc::Sender<Message>> {
+        self.lock()
+            .1
+            .get(room)
+            .map(|room| {
+                room.members
+                    .iter()
+                    .filter(|(id, _)| *id != me)
+                    .map(|(_, inbox)| inbox.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// A member goes: a room of two closes with it, a larger one when fewer than two remain, and
+    /// one still waiting when it empties.
+    fn leave(&self, room_id: &RoomId, me: u64) {
+        let mut guard = self.lock();
+        let rooms = &mut guard.1;
+        let Some(room) = rooms.get_mut(room_id) else { return };
+        room.members.retain(|(id, _)| *id != me);
+        let ready = *room.state.borrow() == State::Ready;
+        let close = room.members.is_empty() || (ready && (room.join.size == 2 || room.members.len() < 2));
+        if close {
+            room.state.send_replace(State::Closed);
+            rooms.remove(room_id);
+        }
+    }
+}
+
+/// One device's relay connection (§15.2).
+pub async fn serve(mut socket: WebSocket, rooms: Rooms) {
+    let Ok(Some(Ok(Message::Binary(first)))) = tokio::time::timeout(JOIN_TIMEOUT, socket.recv()).await else {
+        return;
+    };
+    let Ok(join) = Join::decode(&first) else {
+        let _ = socket.send(answer(JoinAnswer::Refused)).await;
+        return;
+    };
+    let room = join.room;
+    let Some((me, mut inbox, mut state)) = rooms.enter(join) else {
+        let _ = socket.send(answer(JoinAnswer::Refused)).await;
+        return;
+    };
+    run(&mut socket, &rooms, &room, me, &mut inbox, &mut state).await;
+    rooms.leave(&room, me);
+    let _ = socket.send(Message::Close(None)).await;
+}
+
+async fn run(
+    socket: &mut WebSocket,
+    rooms: &Rooms,
+    room: &RoomId,
+    me: u64,
+    inbox: &mut mpsc::Receiver<Message>,
+    state: &mut watch::Receiver<State>,
+) {
+    // Waiting for the others, until the opener's deadline.
+    let Some(deadline) = rooms.deadline(room) else { return };
+    loop {
+        if *state.borrow_and_update() == State::Ready {
+            break;
+        }
+        tokio::select! {
+            changed = state.changed() => if changed.is_err() || *state.borrow() == State::Closed { return },
+            () = tokio::time::sleep_until(deadline) => {
+                let _ = socket.send(answer(JoinAnswer::Refused)).await;
+                return;
+            }
+            received = socket.recv() => match received {
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                _ => return,
+            },
+        }
+    }
+    if socket.send(answer(JoinAnswer::Ready)).await.is_err() {
+        return;
+    }
+    let others = rooms.others(room, me);
+    let end = Instant::now() + MAX_LIFETIME;
+    loop {
+        tokio::select! {
+            () = tokio::time::sleep_until(end) => return,
+            changed = state.changed() => if changed.is_err() || *state.borrow() == State::Closed { return },
+            frame = inbox.recv() => match frame {
+                Some(frame) => if socket.send(frame).await.is_err() { return },
+                None => return,
+            },
+            received = socket.recv() => match received {
+                Some(Ok(frame @ Message::Binary(_))) => {
+                    for other in &others {
+                        // A member that left has no inbox any more; the room closes soon.
+                        let _ = other.send(frame.clone()).await;
+                    }
+                }
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                _ => return,
+            },
+        }
+    }
+}
+
+fn answer(answer: JoinAnswer) -> Message {
+    Message::Binary(answer.encode().into())
+}

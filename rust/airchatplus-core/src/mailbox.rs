@@ -58,6 +58,13 @@ pub enum Event {
         contact: ContactId,
         message: MessageRow,
     },
+    /// A file's content arrived whole over a relay (§15.3).
+    FileReceived {
+        contact: ContactId,
+        message: MessageRow,
+    },
+    /// A relay room waits: the platform should open the rooms of [`Device::relays`].
+    RelayWanted,
     /// The session ended (signed in elsewhere, or out): the device should sign out.
     SessionEnded,
 }
@@ -94,7 +101,21 @@ pub struct Message {
     pub text: String,
     pub sent_at: i64,
     pub stored_at: i64,
+    /// For a file: its content went across whole.
     pub delivered: bool,
+    pub file: Option<FileInfo>,
+    /// A file not sent, or not received, within its window (§15.3).
+    pub failed: bool,
+}
+
+/// What a file message says of its file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileInfo {
+    pub name: String,
+    pub mime: String,
+    pub size: u64,
+    /// Bytes of it here so far.
+    pub stored: u64,
 }
 
 /// A text not acknowledged yet: contact, message id, text, sent at, the prekey it takes.
@@ -287,7 +308,7 @@ impl Device {
         let texts: Vec<Unsent> = {
             let mut statement = self.db.prepare(
                 "SELECT contact, message_id, text, sent_at, prekey FROM messages
-                 WHERE outgoing = 1 AND delivered = 0 ORDER BY id",
+                 WHERE outgoing = 1 AND delivered = 0 AND file_size IS NULL ORDER BY id",
             )?;
             statement
                 .query_map([], |row| {
@@ -408,10 +429,12 @@ impl Device {
     /// A conversation, in the order this device stored it.
     pub fn messages(&self, contact: ContactId) -> Result<Vec<Message>, DeviceError> {
         let mut statement = self.db.prepare(
-            "SELECT id, outgoing, text, sent_at, stored_at, delivered FROM messages WHERE contact = ?1 ORDER BY id",
+            "SELECT id, outgoing, text, sent_at, stored_at, delivered, failed, file_size, file_name, mime, stored
+             FROM messages WHERE contact = ?1 ORDER BY id",
         )?;
         Ok(statement
             .query_map([contact], |row| {
+                let size: Option<i64> = row.get(7)?;
                 Ok(Message {
                     id: row.get(0)?,
                     contact,
@@ -420,6 +443,16 @@ impl Device {
                     sent_at: row.get(3)?,
                     stored_at: row.get(4)?,
                     delivered: row.get(5)?,
+                    failed: row.get(6)?,
+                    file: match size {
+                        Some(size) => Some(FileInfo {
+                            name: row.get(8)?,
+                            mime: row.get(9)?,
+                            size: size.unsigned_abs(),
+                            stored: row.get::<_, i64>(10)?.unsigned_abs(),
+                        }),
+                        None => None,
+                    },
                 })
             })?
             .collect::<Result<_, _>>()?)
@@ -649,6 +682,18 @@ impl Device {
                     }
                     self.queue(row.id, &ChatMessage::StaticKeyTaken(version))?;
                 }
+            }
+            ChatMessage::FileOffer { id, sent_at_ms, meta } => {
+                if let Some(message) = self.take_offer(row.id, id, sent_at_ms, &meta)? {
+                    events.push(Event::MessageReceived {
+                        contact: row.id,
+                        message,
+                    });
+                }
+            }
+            ChatMessage::RelayInvite(invite) => {
+                self.take_invite(row.id, &invite)?;
+                events.push(Event::RelayWanted);
             }
             ChatMessage::DeliveryKey(key) => {
                 self.db.execute(

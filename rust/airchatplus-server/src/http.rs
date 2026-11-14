@@ -1,5 +1,6 @@
-//! The server's HTTP side: the account endpoint (§13, §14.1, §14.5), one request per `POST`, and
-//! the mailbox endpoint (§14.6), a WebSocket per signed-in device.
+//! The server's HTTP side: the account endpoint (§13, §14.1, §14.5), one request per `POST`; the
+//! mailbox endpoint (§14.6), a WebSocket per signed-in device; and the relay (§15.2), a WebSocket
+//! per member of a room.
 //!
 //! Nothing here logs requests: no addresses, no names, no times (requirement S-5).
 
@@ -27,12 +28,15 @@ use axum::{
 };
 use tokio::sync::Notify;
 
-use crate::{service::Service, store::Waiting};
+use crate::{relay::Rooms, service::Service, store::Waiting};
 
 /// The largest request: a deposit of the largest mail, with the header and the longest name.
 const MAX_BODY: usize = MAIL_SIZES[2] + 512;
 /// The largest frame a device sends: its first, an `authorized` request.
 const MAX_DEVICE_FRAME: usize = 1024;
+/// The largest frame a relay passes on: a link record of a video part with room to spare (§6.4,
+/// §8.6).
+const MAX_RELAY_FRAME: usize = 64 * 1024;
 /// How long a device has to answer the mailbox challenge.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often an open mailbox connection checks that its session still holds, besides whenever it
@@ -42,6 +46,7 @@ const SESSION_CHECK: Duration = Duration::from_secs(60);
 #[derive(Clone)]
 struct Shared {
     service: Arc<Mutex<Service>>,
+    rooms: Rooms,
     /// Wakes the mailbox connections of an account when something arrives for it or one of its
     /// sessions ends.
     wakers: Arc<Mutex<HashMap<String, Arc<Notify>>>>,
@@ -91,6 +96,7 @@ pub fn today() -> i64 {
 pub fn app(service: Service) -> Router {
     let shared = Shared {
         service: Arc::new(Mutex::new(service)),
+        rooms: Rooms::default(),
         wakers: Arc::default(),
     };
     let expiring = shared.clone();
@@ -104,6 +110,7 @@ pub fn app(service: Service) -> Router {
     Router::new()
         .route("/v1/account", post(account))
         .route("/v1/mailbox", get(mailbox))
+        .route("/v1/relay", get(relay))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .with_state(shared)
 }
@@ -122,6 +129,24 @@ async fn account(
         .unwrap_or_default();
     shared.wake(changes);
     ([(header::CONTENT_TYPE, "application/octet-stream")], answer)
+}
+
+async fn relay(
+    State(shared): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    let source = peer.ip();
+    let allowed = shared
+        .with_service(move |service| service.may_join(source, Instant::now()))
+        .await
+        .unwrap_or(false);
+    if !allowed {
+        return axum::http::StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    upgrade
+        .max_message_size(MAX_RELAY_FRAME)
+        .on_upgrade(move |socket| crate::relay::serve(socket, shared.rooms))
 }
 
 async fn mailbox(State(shared): State<Shared>, upgrade: WebSocketUpgrade) -> Response {

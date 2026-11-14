@@ -1,6 +1,8 @@
 package com.plyg.airchatplus.ui
 
 import android.app.Application
+import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.annotation.StringRes
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -17,6 +19,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+
+private const val MAX_FILE_BYTES = 64 shl 20
 
 /** A message for the user: a string resource and its one number, if any. */
 data class Message(@param:StringRes val id: Int, val arg: Int? = null)
@@ -104,6 +108,46 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         act {
             core.device?.sendText(core.transport, contact, text)
             reloadChat()
+        }
+    }
+
+    /** Sends the file at `uri` to the open conversation (at most 64 MiB). */
+    fun sendFile(uri: Uri) {
+        val contact = ui.value.chat ?: return
+        act {
+            val resolver = getApplication<Application>().contentResolver
+            val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+                if (it.moveToFirst()) it.getString(0) else null
+            } ?: "file"
+            val mime = resolver.getType(uri) ?: "application/octet-stream"
+            val bytes = resolver.openInputStream(uri)?.use { input ->
+                val out = java.io.ByteArrayOutputStream()
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    out.write(buffer, 0, read)
+                    if (out.size() > MAX_FILE_BYTES) throw CoreException.InvalidMessage()
+                }
+                out.toByteArray()
+            } ?: return@act
+            try {
+                core.device?.sendFile(core.transport, contact, bytes, mime, name.take(255))
+            } finally {
+                bytes.fill(0)
+            }
+            // Opens the file's relay room now, not at the next minute's look.
+            core.refresh()
+        }
+    }
+
+    /** Writes a received file where the user chose; only then is it in clear outside the app. */
+    fun saveFile(message: Long, uri: Uri) = act {
+        val bytes = core.device?.readFile(message) ?: return@act
+        try {
+            getApplication<Application>().contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+        } finally {
+            bytes.fill(0)
         }
     }
 

@@ -1,6 +1,8 @@
 package com.plyg.airchatplus.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -216,6 +218,15 @@ private fun ChatScreen(contact: ContactRecord, ui: UiState, model: AppViewModel)
     BackHandler(onBack = model::closeChat)
     var text by remember { mutableStateOf("") }
     val list = rememberLazyListState()
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let(model::sendFile)
+    }
+    var saving by remember { mutableStateOf<Long?>(null) }
+    val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri ->
+        val message = saving
+        if (uri != null && message != null) model.saveFile(message, uri)
+        saving = null
+    }
     LaunchedEffect(ui.messages.size) {
         if (ui.messages.isNotEmpty()) list.animateScrollToItem(ui.messages.size - 1)
     }
@@ -245,12 +256,26 @@ private fun ChatScreen(contact: ContactRecord, ui: UiState, model: AppViewModel)
                         color = if (message.outgoing) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
                     ) {
                         Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-                            Text(message.text)
-                            if (message.outgoing) {
-                                Text(
-                                    stringResource(if (message.delivered) R.string.delivered else R.string.sending),
-                                    style = MaterialTheme.typography.labelSmall,
-                                )
+                            val file = message.file
+                            if (file == null) {
+                                Text(message.text)
+                            } else {
+                                Text(file.name)
+                                Text(stringResource(R.string.file_size, file.size.toLong() / 1024 + 1), style = MaterialTheme.typography.labelSmall)
+                            }
+                            val status = when {
+                                message.failed -> R.string.not_sent
+                                file != null && !message.outgoing && !message.delivered -> R.string.receiving
+                                file != null && !message.outgoing -> null
+                                message.delivered -> R.string.delivered
+                                else -> R.string.sending
+                            }
+                            status?.let { Text(stringResource(it), style = MaterialTheme.typography.labelSmall) }
+                            if (file != null && !message.outgoing && message.delivered) {
+                                TextButton(onClick = {
+                                    saving = message.id
+                                    save.launch(file.name)
+                                }) { Text(stringResource(R.string.save)) }
                             }
                         }
                     }
@@ -259,6 +284,9 @@ private fun ChatScreen(contact: ContactRecord, ui: UiState, model: AppViewModel)
         }
         Status(ui)
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            TextButton(onClick = { pick.launch(arrayOf("*/*")) }, enabled = !ui.busy && !contact.blocked) {
+                Text(stringResource(R.string.attach))
+            }
             OutlinedTextField(
                 value = text,
                 onValueChange = { text = it },

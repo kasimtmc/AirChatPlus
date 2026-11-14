@@ -13,8 +13,8 @@ dependencies = [
 
 [[package]]
 name = "airchat-protocol"
-version = "0.3.0"
-source = "git+https://github.com/kasimtmc/airchat-protocol?tag=v0.3.0#903d5250064a9c599e70def18d5875a78e258725"
+version = "0.4.0"
+source = "git+https://github.com/kasimtmc/airchat-protocol?tag=v0.4.0#a5bcf1734e212ac0f9234d09284c71302b1af23e"
 dependencies = [
  "argon2",
  "getrandom 0.4.3",
@@ -34,8 +34,8 @@ dependencies = [
 
 [[package]]
 name = "airchat-storage"
-version = "0.1.0"
-source = "git+https://github.com/kasimtmc/airchat-storage?tag=v0.1.0#3b7131d35d35cd82c476dc92f090cd761070a9d5"
+version = "0.1.1"
+source = "git+https://github.com/kasimtmc/airchat-storage?tag=v0.1.1#de1b4eabeb5b81a3f11da7ecd58504c67dbb5917"
 dependencies = [
  "airchat-protocol",
  "rusqlite",

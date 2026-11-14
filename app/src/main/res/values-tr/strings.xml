@@ -60,4 +60,9 @@
     <string name="unblock">Engeli kaldır</string>
     <string name="blocked_label">%1$s (engelli)</string>
     <string name="error_blocked">Bu kişi engelli.</string>
+    <string name="attach">Dosya</string>
+    <string name="save">Kaydet</string>
+    <string name="receiving">Alınıyor…</string>
+    <string name="not_sent">Gönderilemedi</string>
+    <string name="file_size">%1$d KB</string>
 </resources>

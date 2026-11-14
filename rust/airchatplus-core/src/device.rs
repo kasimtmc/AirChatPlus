@@ -5,10 +5,12 @@
 //! platform keeps only the PIN record, wrapped once more by its secure hardware.
 
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use airchat_protocol::relay::RoomId;
 use airchat_protocol::{
     account::Action,
     crypto::{CryptoError, SecretBytes, kem::DecapsulationKey, pin::PinParams},
@@ -16,15 +18,19 @@ use airchat_protocol::{
     mail::{self, DELIVERY_KEY_LEN, SignedStaticKey},
 };
 use airchat_storage::{
-    StorageError, Vault, VaultError,
+    FileStore, StorageError, Vault, VaultError,
     database::{self, Migration},
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use zeroize::Zeroizing;
 
-use crate::account::{self, ClientError, Session, Transport};
+use crate::{
+    account::{self, ClientError, Session, Transport},
+    transfer::Transfer,
+};
 
 const DATABASE_FILE: &str = "airchatplus.db";
+const FILES_DIR: &str = "files";
 /// Shortest app PIN, as AirChat's.
 pub const MIN_PIN_LEN: usize = 6;
 
@@ -126,10 +132,29 @@ const MIGRATIONS: &[Migration] = &[
     ),
     // Blocking (C-4).
     Migration::sql("ALTER TABLE contacts ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0;"),
+    // Files (§8.4, §15.3): a message is a file when file_size is set; its content is in the file
+    // store under the message's row, `stored` bytes of it so far. Relay rooms to open or join.
+    Migration::sql(
+        "ALTER TABLE messages ADD COLUMN file_size INTEGER;
+         ALTER TABLE messages ADD COLUMN file_sha256 BLOB;
+         ALTER TABLE messages ADD COLUMN mime TEXT;
+         ALTER TABLE messages ADD COLUMN file_name TEXT;
+         ALTER TABLE messages ADD COLUMN stored INTEGER NOT NULL DEFAULT 0;
+         ALTER TABLE messages ADD COLUMN failed INTEGER NOT NULL DEFAULT 0;
+         CREATE TABLE relays (
+             room BLOB PRIMARY KEY,
+             token BLOB NOT NULL,
+             contact INTEGER NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+             message INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+             opener INTEGER NOT NULL,
+             created_at INTEGER NOT NULL
+         );",
+    ),
 ];
 
 /// Every table that belongs to the signed-in account; signing out empties them.
 const ACCOUNT_TABLES: &[&str] = &[
+    "relays",
     "outbox",
     "messages",
     "their_prekeys",
@@ -188,6 +213,21 @@ impl From<airchat_protocol::mail::MailError> for DeviceError {
     }
 }
 
+impl From<airchat_protocol::link::LinkError> for DeviceError {
+    fn from(_: airchat_protocol::link::LinkError) -> Self {
+        Self::Client(ClientError::Protocol)
+    }
+}
+
+impl From<airchat_protocol::relay::RelayError> for DeviceError {
+    fn from(error: airchat_protocol::relay::RelayError) -> Self {
+        match error {
+            airchat_protocol::relay::RelayError::Crypto(error) => error.into(),
+            _ => Self::Client(ClientError::Protocol),
+        }
+    }
+}
+
 impl From<CryptoError> for DeviceError {
     fn from(error: CryptoError) -> Self {
         Self::Storage(error.into())
@@ -205,6 +245,10 @@ pub(crate) struct Own {
 pub struct Device {
     pub(crate) db: Connection,
     pub(crate) own: Option<Own>,
+    /// Files' content, encrypted at rest, by message row.
+    pub(crate) files: FileStore,
+    /// Relay rooms with a link going on, by room.
+    pub(crate) transfers: HashMap<RoomId, Transfer>,
 }
 
 impl Device {
@@ -223,7 +267,18 @@ impl Device {
         }
         let (vault, record) = Vault::create(pin, params)?;
         let db = database::open(&database_path(dir), &vault, MIGRATIONS)?;
-        Ok((Self { db, own: None }, record))
+        // Left by storage whose database is gone; unreadable without its key anyway.
+        let _ = std::fs::remove_dir_all(dir.join(FILES_DIR));
+        let files = FileStore::new(dir.join(FILES_DIR), &vault)?;
+        Ok((
+            Self {
+                db,
+                own: None,
+                files,
+                transfers: HashMap::new(),
+            },
+            record,
+        ))
     }
 
     pub fn unlock(dir: &Path, pin_record: &[u8], pin: &[u8]) -> Result<Self, DeviceError> {
@@ -233,7 +288,13 @@ impl Device {
         let vault = Vault::unlock_with_pin(pin_record, pin)?;
         let db = database::open(&database_path(dir), &vault, MIGRATIONS)?;
         let own = load_own(&db)?;
-        Ok(Self { db, own })
+        let files = FileStore::new(dir.join(FILES_DIR), &vault)?;
+        Ok(Self {
+            db,
+            own,
+            files,
+            transfers: HashMap::new(),
+        })
     }
 
     /// `name@server` while signed in.
@@ -279,6 +340,14 @@ impl Device {
     /// again makes a new identity (A-5).
     pub fn sign_out(&mut self, transport: &dyn Transport) -> Result<(), DeviceError> {
         let own = self.own.take().ok_or(DeviceError::NotSignedIn)?;
+        self.transfers.clear();
+        let files: Vec<i64> = {
+            let mut statement = self.db.prepare("SELECT id FROM messages WHERE file_size IS NOT NULL")?;
+            statement.query_map([], |row| row.get(0))?.collect::<Result<_, _>>()?
+        };
+        for file in files {
+            self.files.delete(file)?;
+        }
         let tx = self.db.transaction()?;
         for table in ACCOUNT_TABLES {
             tx.execute(&format!("DELETE FROM {table}"), [])?;

@@ -9,7 +9,7 @@ publish.workspace = true
 [dependencies]
 airchat-protocol.workspace = true
 # The vault, the SQLCipher database and encrypted files, shared with AirChat.
-airchat-storage = { git = "https://github.com/kasimtmc/airchat-storage", tag = "v0.1.0" }
+airchat-storage = { git = "https://github.com/kasimtmc/airchat-storage", tag = "v0.1.1" }
 # SQLCipher: the whole database file, including its structure, is encrypted (requirement S-2).
 # OpenSSL is built from source because Android does not expose a system libcrypto.
 rusqlite = { version = "0.42.0", features = ["bundled-sqlcipher-vendored-openssl"] }

@@ -221,6 +221,11 @@ impl Service {
         std::mem::take(&mut self.changes)
     }
 
+    /// Whether `source` may join a relay room now (§15.2).
+    pub fn may_join(&mut self, source: IpAddr, now: Instant) -> bool {
+        self.limits.join(source, now).is_none()
+    }
+
     /// A challenge for a mailbox connection to answer (§14.6).
     pub fn mailbox_challenge(&mut self, now: Instant) -> Result<[u8; NONCE_LEN], ServiceError> {
         self.new_challenge(now)

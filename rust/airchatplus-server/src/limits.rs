@@ -59,6 +59,8 @@ pub struct Limits {
     deposits: Counter<IpAddr>,
     /// Deposits of contact requests per source (§14.5).
     requests: Counter<IpAddr>,
+    /// Relay joins per source (§15.2).
+    joins: Counter<IpAddr>,
     /// Failed sign ins per source, and per name: for names with and without an account alike.
     failures_by_source: Counter<IpAddr>,
     failures_by_name: Counter<String>,
@@ -72,6 +74,7 @@ impl Default for Limits {
             registrations: Counter::new(5, 60 * MINUTE),
             deposits: Counter::new(600, MINUTE),
             requests: Counter::new(20, 60 * MINUTE),
+            joins: Counter::new(60, MINUTE),
             failures_by_source: Counter::new(30, 15 * MINUTE),
             failures_by_name: Counter::new(10, 15 * MINUTE),
         }
@@ -101,6 +104,11 @@ impl Limits {
     /// A deposit of a contact request.
     pub fn request(&mut self, source: IpAddr, now: Instant) -> Option<u32> {
         Self::take(&mut self.requests, source, now)
+    }
+
+    /// A relay join.
+    pub fn join(&mut self, source: IpAddr, now: Instant) -> Option<u32> {
+        Self::take(&mut self.joins, source, now)
     }
 
     fn take(counter: &mut Counter<IpAddr>, source: IpAddr, now: Instant) -> Option<u32> {

@@ -6,5 +6,6 @@
 
 pub mod http;
 pub mod limits;
+pub mod relay;
 pub mod service;
 pub mod store;

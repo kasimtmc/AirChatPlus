@@ -13,6 +13,7 @@ import com.plyg.airchatplus.core.deviceExists
 import com.plyg.airchatplus.core.unlockDevice
 import com.plyg.airchatplus.mailbox.Mailbox
 import com.plyg.airchatplus.mailbox.MailboxService
+import com.plyg.airchatplus.mailbox.Relays
 import java.io.File
 import java.net.URL
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -43,7 +44,8 @@ class AppCore(private val context: Context) {
     val transport = HttpTransport(URL(BuildConfig.SERVER_URL))
     private val pins = PinStore(context)
     private val dir = File(context.noBackupFilesDir, "core").apply { mkdirs() }.path
-    private val mailbox = Mailbox(this, mailboxUrl(BuildConfig.SERVER_URL))
+    private val mailbox = Mailbox(this, endpoint(BuildConfig.SERVER_URL, "mailbox"))
+    private val relays = Relays(this, endpoint(BuildConfig.SERVER_URL, "relay"))
     private val state = MutableStateFlow(CoreState(if (deviceExists(dir) && pins.load() != null) Phase.Locked else Phase.NoPin))
     private val events = MutableSharedFlow<CoreEvent>(extraBufferCapacity = 64)
     val states: StateFlow<CoreState> = state.asStateFlow()
@@ -72,6 +74,7 @@ class AppCore(private val context: Context) {
 
     fun lock() {
         mailbox.stop()
+        relays.stopAll()
         MailboxService.stop(context)
         device?.close()
         device = null
@@ -92,6 +95,7 @@ class AppCore(private val context: Context) {
 
     fun signOut() {
         mailbox.stop()
+        relays.stopAll()
         MailboxService.stop(context)
         requireDevice().signOut(transport)
         refresh()
@@ -112,15 +116,20 @@ class AppCore(private val context: Context) {
         }
         if (address == null) {
             mailbox.stop()
+            relays.stopAll()
         } else {
             mailbox.start()
             MailboxService.start(context)
+            relays.sync()
         }
     }
 
     fun messages(contact: Long): List<MessageRecord> = device?.messages(contact) ?: emptyList()
 
-    internal fun onConnected(connected: Boolean) = state.update { it.copy(connected = connected) }
+    internal fun onConnected(connected: Boolean) {
+        state.update { it.copy(connected = connected) }
+        if (connected) relays.sync()
+    }
 
     internal fun onEvents(list: List<CoreEvent>) {
         if (list.any { it is CoreEvent.SessionEnded }) {
@@ -129,6 +138,7 @@ class AppCore(private val context: Context) {
             return
         }
         if (list.isNotEmpty()) refresh()
+        if (list.any { it is CoreEvent.RelayWanted }) relays.sync()
         if (!visible && list.any { it is CoreEvent.MessageReceived || it is CoreEvent.RequestReceived }) {
             MailboxService.channels(context)
             val notification = MailboxService.notification(
@@ -152,8 +162,8 @@ class AppCore(private val context: Context) {
     private fun requireDevice() = device ?: throw IllegalStateException("locked")
 
     private companion object {
-        /** The mailbox endpoint next to the account endpoint, over WebSocket. */
-        fun mailboxUrl(accountUrl: String): String =
-            accountUrl.replace("/v1/account", "/v1/mailbox").replaceFirst("http", "ws")
+        /** An endpoint next to the account endpoint, over WebSocket: mailbox or relay. */
+        fun endpoint(accountUrl: String, name: String): String =
+            accountUrl.replace("/v1/account", "/v1/$name").replaceFirst("http", "ws")
     }
 }

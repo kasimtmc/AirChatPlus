@@ -160,6 +160,13 @@ pub enum CoreEvent {
         contact: i64,
         message: i64,
     },
+    /// A file's content arrived whole.
+    FileReceived {
+        contact: i64,
+        message: i64,
+    },
+    /// A relay room waits: open the rooms of `relays()`.
+    RelayWanted,
     /// Signed in elsewhere or out: sign out here.
     SessionEnded,
 }
@@ -171,6 +178,8 @@ impl From<Event> for CoreEvent {
             Event::ContactAdded { contact, address } => Self::ContactAdded { contact, address },
             Event::MessageReceived { contact, message } => Self::MessageReceived { contact, message },
             Event::MessageDelivered { contact, message } => Self::MessageDelivered { contact, message },
+            Event::FileReceived { contact, message } => Self::FileReceived { contact, message },
+            Event::RelayWanted => Self::RelayWanted,
             Event::SessionEnded => Self::SessionEnded,
         }
     }
@@ -208,6 +217,46 @@ pub struct MessageRecord {
     pub sent_at: i64,
     pub stored_at: i64,
     pub delivered: bool,
+    pub file: Option<FileRecord>,
+    /// A file not across within its three hours.
+    pub failed: bool,
+}
+
+#[derive(uniffi::Record)]
+pub struct FileRecord {
+    pub name: String,
+    pub mime: String,
+    pub size: u64,
+    pub stored: u64,
+}
+
+/// A relay room to open or join: connect to the relay endpoint and send `join`.
+#[derive(uniffi::Record)]
+pub struct RelayJob {
+    pub room: Vec<u8>,
+    pub join: Vec<u8>,
+}
+
+/// What a relay frame leads to: frames to send back, events, and whether the room is done.
+#[derive(uniffi::Record)]
+pub struct RelayStep {
+    pub send: Vec<Vec<u8>>,
+    pub done: bool,
+    pub events: Vec<CoreEvent>,
+}
+
+impl From<airchatplus_core::transfer::RelayStep> for RelayStep {
+    fn from(step: airchatplus_core::transfer::RelayStep) -> Self {
+        Self {
+            send: step.send,
+            done: step.done,
+            events: step.events.into_iter().map(CoreEvent::from).collect(),
+        }
+    }
+}
+
+fn room(bytes: &[u8]) -> Result<airchat_protocol::relay::RoomId, CoreError> {
+    bytes.try_into().map_err(|_| CoreError::NoSuch)
 }
 
 /// The device's storage, open; everything goes through it.
@@ -348,6 +397,56 @@ impl CoreDevice {
         Ok(self.lock().flush(&Carrier(transport))?)
     }
 
+    /// Sends a file (at most 64 MiB): offered in mail, carried over a relay within three hours.
+    pub fn send_file(
+        &self,
+        transport: Arc<dyn Transport>,
+        contact: i64,
+        bytes: Vec<u8>,
+        mime: String,
+        name: String,
+    ) -> Result<i64, CoreError> {
+        let bytes = Zeroizing::new(bytes);
+        Ok(self
+            .lock()
+            .send_file(&Carrier(transport), contact, &bytes, &mime, &name)?)
+    }
+
+    /// A file's content, once here whole.
+    pub fn read_file(&self, message: i64) -> Result<Vec<u8>, CoreError> {
+        Ok(self.lock().read_file(message)?.to_vec())
+    }
+
+    /// The relay rooms to be in now.
+    pub fn relays(&self) -> Result<Vec<RelayJob>, CoreError> {
+        Ok(self
+            .lock()
+            .relays()?
+            .into_iter()
+            .map(|job| RelayJob {
+                room: job.room.to_vec(),
+                join: job.join,
+            })
+            .collect())
+    }
+
+    /// The relay answered *ready* in `room`.
+    pub fn relay_ready(&self, room: Vec<u8>) -> Result<RelayStep, CoreError> {
+        Ok(self.lock().relay_ready(&self::room(&room)?)?.into())
+    }
+
+    /// A frame the relay passed on in `room`.
+    pub fn relay_frame(&self, room: Vec<u8>, frame: Vec<u8>) -> Result<RelayStep, CoreError> {
+        Ok(self.lock().relay_frame(&self::room(&room)?, &frame)?.into())
+    }
+
+    /// The connection to `room` ended.
+    pub fn relay_closed(&self, room: Vec<u8>) {
+        if let Ok(room) = self::room(&room) {
+            self.lock().relay_closed(&room);
+        }
+    }
+
     pub fn contacts(&self) -> Result<Vec<ContactRecord>, CoreError> {
         Ok(self
             .lock()
@@ -388,6 +487,13 @@ impl CoreDevice {
                 sent_at: m.sent_at,
                 stored_at: m.stored_at,
                 delivered: m.delivered,
+                file: m.file.map(|f| FileRecord {
+                    name: f.name,
+                    mime: f.mime,
+                    size: f.size,
+                    stored: f.stored,
+                }),
+                failed: m.failed,
             })
             .collect())
     }
