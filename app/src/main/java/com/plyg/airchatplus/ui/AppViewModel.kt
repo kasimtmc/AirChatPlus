@@ -201,6 +201,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun hangUp() = core.calls.hangUp()
 
+    fun setSpeaker(on: Boolean) = core.calls.setSpeaker(on)
+
     fun createGroup(name: String, contacts: List<Long>) = act {
         core.device?.createGroup(core.transport, name.trim(), contacts)
         core.refresh()

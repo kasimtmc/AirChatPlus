@@ -595,6 +595,9 @@ private fun CallScreen(call: CallUi, contacts: List<ContactRecord>, model: AppVi
                 }) { Text(stringResource(R.string.answer)) }
                 OutlinedButton(onClick = model::hangUp) { Text(stringResource(R.string.decline)) }
             } else if (call.phase != CallPhase.Ended) {
+                OutlinedButton(onClick = { model.setSpeaker(!call.speaker) }) {
+                    Text(stringResource(if (call.speaker) R.string.earpiece else R.string.speaker))
+                }
                 Button(onClick = model::hangUp) { Text(stringResource(R.string.hang_up)) }
             }
         }

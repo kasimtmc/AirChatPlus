@@ -101,4 +101,6 @@
     <string name="delete_group_confirm">Grup ve mesajları bütün üyelerden silinir. Geri alınamaz.</string>
     <string name="cancel">Vazgeç</string>
     <string name="no_longer_available">Artık alınamaz</string>
+    <string name="speaker">Hoparlör</string>
+    <string name="earpiece">Ahize</string>
 </resources>

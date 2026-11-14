@@ -26,6 +26,8 @@ data class CallUi(
     val phase: CallPhase,
     val answeredAt: Long? = null,
     val ended: CallEndReason? = null,
+    /** The loudspeaker instead of the earpiece. */
+    val speaker: Boolean = false,
 )
 
 /**
@@ -55,6 +57,12 @@ class Calls(private val context: Context, private val core: AppCore, private val
         update(call.id) { it.copy(phase = CallPhase.Talking, answeredAt = System.currentTimeMillis()) }
         startVoice(call.id)
         apply(step)
+    }
+
+    /** Plays the call on the loudspeaker, or on the earpiece again. */
+    fun setSpeaker(on: Boolean) = worker.execute {
+        engine?.speaker = on
+        state.value = state.value?.copy(speaker = on)
     }
 
     fun hangUp() = worker.execute {
@@ -133,6 +141,7 @@ class Calls(private val context: Context, private val core: AppCore, private val
             step?.let(::apply)
         }.apply {
             open(loud = false)
+            speaker = state.value?.speaker
             startPlaying()
             startSending()
         }
