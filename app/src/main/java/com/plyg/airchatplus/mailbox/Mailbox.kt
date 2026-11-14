@@ -34,6 +34,11 @@ class Mailbox(private val core: AppCore, private val url: String) {
         connect()
     }
 
+    init {
+        // Static keys are renewed weekly (protocol §6.9), also while the connection stays open.
+        worker.scheduleWithFixedDelay({ if (core.states.value.connected) maintain() }, 6, 6, TimeUnit.HOURS)
+    }
+
     @Synchronized
     fun stop() {
         running = false
@@ -72,13 +77,16 @@ class Mailbox(private val core: AppCore, private val url: String) {
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = lost(webSocket)
     }
 
-    /** Connected and opened: send what waited, publish what was not published. */
+    /** Connected and opened: renew keys when due, publish and send what waited. */
     private fun opened() {
         pauseSeconds = 1
         core.onConnected(true)
+        maintain()
+    }
+
+    private fun maintain() {
         val device = core.device ?: return
-        runCatching { device.publish(core.transport) }
-        runCatching { device.flush(core.transport) }
+        runCatching { device.maintain(core.transport) }
     }
 
     private fun lost(webSocket: WebSocket) {

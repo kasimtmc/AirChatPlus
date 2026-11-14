@@ -202,6 +202,7 @@ impl Device {
     pub fn accept_request(&mut self, transport: &dyn Transport, id: RequestId) -> Result<ContactId, DeviceError> {
         let incoming = self.received_request(id)?.ok_or(DeviceError::NoSuch)?;
         let own = self.own()?;
+        let newest = own.static_keys.first().map_or(0, |(version, _)| *version);
         let (accept, psk) = mail::accept(&own.session.identity, &self.own_card()?, &incoming)?;
         deposit(transport, &incoming.from.name, &incoming.from.delivery_key, accept)?;
         let tx = self.db.transaction()?;
@@ -210,7 +211,7 @@ impl Device {
             "DELETE FROM sent_requests WHERE server = ?1 AND name = ?2",
             params![incoming.from.server, incoming.from.name],
         )?;
-        let contact = insert_contact(&tx, &incoming.from, &psk)?;
+        let contact = insert_contact(&tx, &incoming.from, &psk, newest)?;
         tx.commit()?;
         self.queue(contact, &ChatMessage::PrekeysWanted(MAX_PREKEYS_WANTED))?;
         let _ = self.flush(transport);
@@ -443,10 +444,12 @@ impl Device {
             let Ok((card, psk)) = mail::open_accept(&me, static_key, &pending, bytes) else {
                 break;
             };
+            // Our card in the request carried our newest static key of then, at most this one.
+            let newest = own.static_keys.first().map_or(0, |(version, _)| *version);
             let address = format!("{}@{}", card.name, card.server);
             let tx = self.db.transaction()?;
             tx.execute("DELETE FROM sent_requests WHERE id = ?1", [id])?;
-            let contact = insert_contact(&tx, &card, &psk)?;
+            let contact = insert_contact(&tx, &card, &psk, newest)?;
             tx.commit()?;
             self.queue(contact, &ChatMessage::PrekeysWanted(MAX_PREKEYS_WANTED))?;
             return Ok(vec![Event::ContactAdded { contact, address }]);
@@ -595,7 +598,13 @@ impl Device {
                     params![row.id, &key[..]],
                 )?;
             }
-            // Static keys are not renewed yet; nothing else is taken from mail (§14.3).
+            ChatMessage::StaticKeyTaken(version) => {
+                self.db.execute(
+                    "UPDATE contacts SET our_static_taken = max(our_static_taken, ?2) WHERE id = ?1",
+                    params![row.id, version],
+                )?;
+            }
+            // Nothing else is taken from mail (§14.3).
             _ => {}
         }
         Ok(events)
@@ -656,7 +665,7 @@ impl Device {
     }
 
     /// Keeps a record for a contact in the outbox, sealed to its static key when flushed.
-    fn queue(&mut self, contact: ContactId, message: &ChatMessage) -> Result<(), DeviceError> {
+    pub(crate) fn queue(&mut self, contact: ContactId, message: &ChatMessage) -> Result<(), DeviceError> {
         let payload = Zeroizing::new(message.encode().map_err(|_| DeviceError::InvalidMessage)?);
         self.db.execute(
             "INSERT INTO outbox (contact, payload) VALUES (?1, ?2)",
@@ -865,11 +874,17 @@ impl Device {
     }
 }
 
-fn insert_contact(tx: &rusqlite::Transaction, card: &Card, psk: &SecretBytes<32>) -> Result<ContactId, DeviceError> {
+/// `our_static` is the version of our static key the contact got with our card.
+fn insert_contact(
+    tx: &rusqlite::Transaction,
+    card: &Card,
+    psk: &SecretBytes<32>,
+    our_static: u32,
+) -> Result<ContactId, DeviceError> {
     tx.execute(
         "INSERT OR REPLACE INTO contacts
-             (server, name, identity, psk, static_version, static_key, delivery_key, added_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             (server, name, identity, psk, static_version, static_key, delivery_key, added_at, our_static_taken)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             card.server,
             card.name,
@@ -878,7 +893,8 @@ fn insert_contact(tx: &rusqlite::Transaction, card: &Card, psk: &SecretBytes<32>
             card.static_key.version,
             &card.static_key.key.as_bytes()[..],
             &card.delivery_key.expose()[..],
-            now_ms()
+            now_ms(),
+            our_static
         ],
     )?;
     Ok(tx.last_insert_rowid())
@@ -930,7 +946,7 @@ fn array<const N: usize>(bytes: &[u8]) -> Result<[u8; N], DeviceError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::time::Instant;
 
     use airchatplus_server::store::Waiting;
@@ -947,7 +963,7 @@ mod tests {
 
     /// A mailbox connection, as the platform runs it: open it, then hand over everything waiting
     /// until nothing is left, saying *taken* for what the device took.
-    fn connect(server: &Server, device: &mut Device) -> Vec<Event> {
+    pub(crate) fn connect(server: &Server, device: &mut Device) -> Vec<Event> {
         let nonce = server.service.borrow_mut().mailbox_challenge(Instant::now()).unwrap();
         let opening = device
             .on_frame(server, &ServerFrame::Challenge { nonce }.encode())
@@ -1002,7 +1018,7 @@ mod tests {
             .unwrap()
     }
 
-    fn pair(
+    pub(crate) fn pair(
         server: &Server,
     ) -> (
         (tempfile::TempDir, Device),

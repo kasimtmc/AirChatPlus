@@ -293,6 +293,12 @@ impl CoreDevice {
         Ok(self.lock().sign_out(&Carrier(transport))?)
     }
 
+    /// Renews the static key when due, tells contacts, sends what waits: run whenever the mailbox
+    /// connection opens, and every few hours while it stays open.
+    pub fn maintain(&self, transport: Arc<dyn Transport>) -> Result<(), CoreError> {
+        Ok(self.lock().maintain(&Carrier(transport))?)
+    }
+
     /// Publishes keys not published yet; run when the server is reachable again.
     pub fn publish(&self, transport: Arc<dyn Transport>) -> Result<(), CoreError> {
         Ok(self.lock().publish(&Carrier(transport))?)

@@ -28,9 +28,10 @@ const DATABASE_FILE: &str = "airchatplus.db";
 /// Shortest app PIN, as AirChat's.
 pub const MIN_PIN_LEN: usize = 6;
 
-/// The schema. Not yet released: migration 1 still grows with stage 2.
-const MIGRATIONS: &[Migration] = &[Migration::sql(
-    "CREATE TABLE account (
+/// The schema. Released: never edit a migration, append one.
+const MIGRATIONS: &[Migration] = &[
+    Migration::sql(
+        "CREATE TABLE account (
          id INTEGER PRIMARY KEY CHECK (id = 1),
          server TEXT NOT NULL,
          name TEXT NOT NULL,
@@ -116,7 +117,14 @@ const MIGRATIONS: &[Migration] = &[Migration::sql(
          contact INTEGER NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
          payload BLOB NOT NULL
      );",
-)];
+    ),
+    // Static key renewal (§6.9): which of our static keys each contact took, and when it was last
+    // told of a newer one. Contacts made so far were paired with version 0.
+    Migration::sql(
+        "ALTER TABLE contacts ADD COLUMN our_static_taken INTEGER NOT NULL DEFAULT 0;
+         ALTER TABLE contacts ADD COLUMN static_told_at INTEGER NOT NULL DEFAULT 0;",
+    ),
+];
 
 /// Every table that belongs to the signed-in account; signing out empties them.
 const ACCOUNT_TABLES: &[&str] = &[
