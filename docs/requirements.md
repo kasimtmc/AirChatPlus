@@ -97,7 +97,7 @@ with an account that exists only so that messages find their recipient.
   others see. A server showing different keys to different people is caught.
 - **F-5** **Gate:** if F-2 to F-4 cannot be met with a design that survives its threat model and
   formal model, AirChat+ falls back to one official, open-source server (and anyone may still run
-  their own, unconnected). *(2026-11-14, user's choice.)*
+  their own, unconnected).
 
 ## 8. Security and privacy
 
