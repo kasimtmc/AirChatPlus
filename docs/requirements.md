@@ -116,7 +116,7 @@ with an account that exists only so that messages find their recipient.
 - **S-7** Assurance as AirChat (S-11): test vectors, fuzzing of every parser on client and server,
   formal models of every new protocol, and an independent audit before a stable release.
 - **S-8** Open source: clients GPL-3.0-or-later, as AirChat; the server **AGPL-3.0-or-later**, so
-  that whoever runs a modified server must publish its source (proposed, 2026-11-14).
+  that whoever runs a modified server must publish its source.
 
 ## 9. Known limits
 
