@@ -145,7 +145,8 @@ transport the platform provides), its UniFFI interface (`airchatplus-ffi`) and a
 (`app/`: register and sign-in screens, the identity seed and session token sealed with an Android
 Keystore key) work against each other. Gate tests passing: the password never leaves the device;
 unknown and known names get one answer shape; limits hold; the server's database holds only §3.
-Still to do: CI and dependency checks, and pinning `airchat-protocol` to a tag.
+`airchat-protocol` is pinned to `v0.2.0`; CI checks format, clippy, tests, dependencies (cargo-deny)
+and the app's build and lint.
 
 ## 6. Open questions (decided in the stage named)
 

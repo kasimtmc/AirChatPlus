@@ -13,4 +13,4 @@ axum = { version = "0.8.9", default-features = false, features = ["http1", "toki
 axum-server = { version = "0.9.2", features = ["tls-rustls"] }
 tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros", "net", "signal"] }
 # Plain SQLite: the server holds nothing secret in clear (docs/architecture.md §3).
-rusqlite = { version = "0.40.2", features = ["bundled"] }
+rusqlite = { version = "0.41.0", features = ["bundled"] }

@@ -8,9 +8,8 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
-# The AirChat protocol, accounts included (§13). A local checkout while §13 is unreleased; pinned to
-# a tag of kasimtmc/airchat-protocol once one carries it.
-airchat-protocol = { path = "../../airchat-protocol" }
+# The AirChat protocol, accounts included (§13), pinned to a release tag.
+airchat-protocol = { git = "https://github.com/kasimtmc/airchat-protocol", tag = "v0.2.0" }
 airchatplus-core = { path = "airchatplus-core" }
 thiserror = "2.0.21"
 uniffi = "0.32.2"

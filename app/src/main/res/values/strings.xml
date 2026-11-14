@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">AirChat+</string>
+    <string name="app_name" translatable="false">AirChat+</string>
     <string name="register">Create account</string>
     <string name="sign_in">Sign in</string>
     <string name="sign_out">Sign out</string>

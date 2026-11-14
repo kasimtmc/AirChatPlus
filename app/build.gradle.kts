@@ -146,11 +146,7 @@ abstract class UniffiBindgen : CargoTask() {
 }
 
 val rustWorkspace: Directory = rootProject.layout.projectDirectory.dir("rust")
-// The protocol crate is a sibling checkout until it is pinned to a tag (rust/Cargo.toml).
-val rustSources = files(
-    fileTree(rustWorkspace) { exclude("target/**") },
-    fileTree(rootProject.layout.projectDirectory.dir("../airchat-protocol")) { include("src/**", "Cargo.toml") },
-)
+val rustSources = fileTree(rustWorkspace) { exclude("target/**") }
 val androidAbis = providers.gradleProperty("airchatplus.abis").get().split(",")
 
 androidComponents {
