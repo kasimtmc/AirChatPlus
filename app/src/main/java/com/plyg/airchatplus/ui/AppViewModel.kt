@@ -86,6 +86,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         core.refresh()
     }
 
+    fun setBlocked(contact: Long, blocked: Boolean) = act {
+        val device = core.device ?: return@act
+        if (blocked) device.block(core.transport, contact) else device.unblock(core.transport, contact)
+        core.refresh()
+    }
+
     fun openChat(contact: Long) {
         ui.update { it.copy(chat = contact, messages = emptyList(), error = null) }
         viewModelScope.launch(Dispatchers.IO) { reloadChat() }
@@ -140,6 +146,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         is CoreException.AlreadyContact -> Message(R.string.error_already_contact)
         is CoreException.NoSuch -> Message(R.string.error_no_such)
         is CoreException.InvalidMessage -> Message(R.string.error_invalid_message)
+        is CoreException.Blocked -> Message(R.string.error_blocked)
         else -> Message(R.string.error_other)
     }
 }

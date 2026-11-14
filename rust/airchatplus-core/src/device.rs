@@ -124,6 +124,8 @@ const MIGRATIONS: &[Migration] = &[
         "ALTER TABLE contacts ADD COLUMN our_static_taken INTEGER NOT NULL DEFAULT 0;
          ALTER TABLE contacts ADD COLUMN static_told_at INTEGER NOT NULL DEFAULT 0;",
     ),
+    // Blocking (C-4).
+    Migration::sql("ALTER TABLE contacts ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0;"),
 ];
 
 /// Every table that belongs to the signed-in account; signing out empties them.
@@ -161,6 +163,8 @@ pub enum DeviceError {
     NoSuch,
     #[error("a message must have 1 to 8192 bytes")]
     InvalidMessage,
+    #[error("the contact is blocked")]
+    Blocked,
     #[error(transparent)]
     Vault(#[from] VaultError),
     #[error(transparent)]

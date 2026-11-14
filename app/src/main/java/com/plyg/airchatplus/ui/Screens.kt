@@ -45,6 +45,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.plyg.airchatplus.Phase
 import com.plyg.airchatplus.R
+import com.plyg.airchatplus.core.ContactRecord
 import com.plyg.airchatplus.core.minPasswordChars
 import com.plyg.airchatplus.core.minPinLength
 
@@ -55,7 +56,7 @@ fun AppScreen(model: AppViewModel = viewModel()) {
     when {
         core.phase == Phase.NoPin || core.phase == Phase.Locked -> Page { PinScreen(core.phase == Phase.NoPin, ui, model) }
         core.phase == Phase.SignedOut -> Page { AccountScreen(ui, model) }
-        ui.chat != null -> ChatScreen(core.contacts.firstOrNull { it.id == ui.chat }?.address.orEmpty(), ui, model)
+        ui.chat != null -> core.contacts.firstOrNull { it.id == ui.chat }?.let { ChatScreen(it, ui, model) }
         else -> Page { HomeScreen(core, ui, model) }
     }
 }
@@ -200,7 +201,7 @@ private fun HomeScreen(core: com.plyg.airchatplus.CoreState, ui: UiState, model:
     if (core.contacts.isEmpty()) Text(stringResource(R.string.no_contacts), style = MaterialTheme.typography.bodySmall)
     core.contacts.forEach { contact ->
         Text(
-            contact.address,
+            if (contact.blocked) stringResource(R.string.blocked_label, contact.address) else contact.address,
             style = MaterialTheme.typography.bodyLarge,
             modifier = Modifier
                 .fillMaxWidth()
@@ -211,7 +212,7 @@ private fun HomeScreen(core: com.plyg.airchatplus.CoreState, ui: UiState, model:
 }
 
 @Composable
-private fun ChatScreen(address: String, ui: UiState, model: AppViewModel) {
+private fun ChatScreen(contact: ContactRecord, ui: UiState, model: AppViewModel) {
     BackHandler(onBack = model::closeChat)
     var text by remember { mutableStateOf("") }
     val list = rememberLazyListState()
@@ -228,7 +229,10 @@ private fun ChatScreen(address: String, ui: UiState, model: AppViewModel) {
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = model::closeChat) { Text(stringResource(R.string.back)) }
-            Text(address, style = MaterialTheme.typography.titleMedium)
+            Text(contact.address, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+            TextButton(onClick = { model.setBlocked(contact.id, !contact.blocked) }, enabled = !ui.busy) {
+                Text(stringResource(if (contact.blocked) R.string.unblock else R.string.block))
+            }
         }
         LazyColumn(state = list, modifier = Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             items(ui.messages, key = { it.id }) { message ->
@@ -266,7 +270,7 @@ private fun ChatScreen(address: String, ui: UiState, model: AppViewModel) {
                     model.send(text)
                     text = ""
                 },
-                enabled = !ui.busy && text.isNotBlank(),
+                enabled = !ui.busy && !contact.blocked && text.isNotBlank(),
             ) { Text(stringResource(R.string.send)) }
         }
     }

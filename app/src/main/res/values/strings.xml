@@ -57,4 +57,8 @@
     <string name="error_already_contact">Already a contact.</string>
     <string name="error_no_such">No such account.</string>
     <string name="error_invalid_message">A message must be 1 to 8192 bytes long.</string>
+    <string name="block">Block</string>
+    <string name="unblock">Unblock</string>
+    <string name="blocked_label">%1$s (blocked)</string>
+    <string name="error_blocked">This contact is blocked.</string>
 </resources>

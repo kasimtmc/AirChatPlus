@@ -76,6 +76,7 @@ pub struct Contact {
     pub id: ContactId,
     pub address: String,
     pub added_at: i64,
+    pub blocked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +103,7 @@ type Unsent = (ContactId, Vec<u8>, String, i64, Option<u32>);
 /// A contact as mail needs it.
 struct Row {
     id: ContactId,
+    blocked: bool,
     name: String,
     identity: PublicIdentity,
     psk: SecretBytes<32>,
@@ -236,7 +238,9 @@ impl Device {
             return Err(DeviceError::InvalidMessage);
         }
         self.own()?;
-        self.contact(contact)?.ok_or(DeviceError::NoSuch)?;
+        if self.contact(contact)?.ok_or(DeviceError::NoSuch)?.blocked {
+            return Err(DeviceError::Blocked);
+        }
         let message_id = random::array::<16>()?;
         let now = now_ms();
         let tx = self.db.transaction()?;
@@ -273,7 +277,9 @@ impl Device {
                 .collect::<Result<_, _>>()?
         };
         for (id, contact, payload) in queued {
-            if let Some(row) = self.contact(contact)? {
+            if let Some(row) = self.contact(contact)?
+                && !row.blocked
+            {
                 self.seal_and_deposit(transport, &row, STATIC_KEY, None, &payload)?;
             }
             self.db.execute("DELETE FROM outbox WHERE id = ?1", [id])?;
@@ -290,7 +296,9 @@ impl Device {
                 .collect::<Result<_, _>>()?
         };
         for (contact, message_id, text, sent_at, prekey) in texts {
-            let Some(row) = self.contact(contact)? else { continue };
+            let Some(row) = self.contact(contact)?.filter(|row| !row.blocked) else {
+                continue;
+            };
             let payload = Zeroizing::new(
                 ChatMessage::Text {
                     id: message_id.try_into().map_err(|_| DeviceError::NoSuch)?,
@@ -320,16 +328,63 @@ impl Device {
         Ok(())
     }
 
+    /// Blocks a contact (C-4): a new delivery key, set at the server at once and mailed to every
+    /// other contact, so the blocked one can no longer leave mail; what it still sends is dropped.
+    pub fn block(&mut self, transport: &dyn Transport, contact: ContactId) -> Result<(), DeviceError> {
+        self.own()?;
+        self.contact(contact)?.ok_or(DeviceError::NoSuch)?;
+        let delivery_key = SecretBytes::<32>::random()?;
+        let tx = self.db.transaction()?;
+        tx.execute("UPDATE contacts SET blocked = 1 WHERE id = ?1", [contact])?;
+        // Nothing more goes to it. Prekeys stay: texts sealed to them open once it is taken back.
+        tx.execute("DELETE FROM outbox WHERE contact = ?1", [contact])?;
+        tx.execute(
+            "UPDATE account SET delivery_key = ?1, delivery_key_published = 0",
+            [&delivery_key.expose()[..]],
+        )?;
+        tx.commit()?;
+        if let Some(own) = self.own.as_mut() {
+            own.delivery_key = delivery_key.clone();
+        }
+        let others: Vec<ContactId> = {
+            let mut statement = self.db.prepare("SELECT id FROM contacts WHERE blocked = 0")?;
+            statement.query_map([], |row| row.get(0))?.collect::<Result<_, _>>()?
+        };
+        for other in others {
+            self.queue(other, &ChatMessage::DeliveryKey(Zeroizing::new(*delivery_key.expose())))?;
+        }
+        // Best effort: what does not get through now goes at the next connection.
+        let _ = self.publish(transport);
+        let _ = self.flush(transport);
+        Ok(())
+    }
+
+    /// Takes a blocked contact back: it gets the current delivery key, and its mail is read again.
+    pub fn unblock(&mut self, transport: &dyn Transport, contact: ContactId) -> Result<(), DeviceError> {
+        let own = self.own()?;
+        let delivery_key = Zeroizing::new(*own.delivery_key.expose());
+        let updated = self
+            .db
+            .execute("UPDATE contacts SET blocked = 0 WHERE id = ?1", [contact])?;
+        if updated == 0 {
+            return Err(DeviceError::NoSuch);
+        }
+        self.queue(contact, &ChatMessage::DeliveryKey(delivery_key))?;
+        let _ = self.flush(transport);
+        Ok(())
+    }
+
     pub fn contacts(&self) -> Result<Vec<Contact>, DeviceError> {
         let mut statement = self
             .db
-            .prepare("SELECT id, name, server, added_at FROM contacts ORDER BY name, server")?;
+            .prepare("SELECT id, name, server, added_at, blocked FROM contacts ORDER BY name, server")?;
         Ok(statement
             .query_map([], |row| {
                 Ok(Contact {
                     id: row.get(0)?,
                     address: format!("{}@{}", row.get::<_, String>(1)?, row.get::<_, String>(2)?),
                     added_at: row.get(3)?,
+                    blocked: row.get(4)?,
                 })
             })?
             .collect::<Result<_, _>>()?)
@@ -462,6 +517,9 @@ impl Device {
             };
             if !mail::tag_key(&pair).is_ok_and(|key| mail::tag_matches(&key, bytes)) {
                 continue;
+            }
+            if row.blocked {
+                return Ok(Vec::new());
             }
             let Some(payload) = self.open_from(&row, &pair, bytes)? else {
                 return Ok(Vec::new());
@@ -842,7 +900,7 @@ impl Device {
             .db
             .query_row(
                 &format!(
-                    "SELECT id, name, identity, psk, static_version, static_key, delivery_key
+                    "SELECT id, name, identity, psk, static_version, static_key, delivery_key, blocked
                      FROM contacts WHERE {condition}"
                 ),
                 [value],
@@ -855,15 +913,17 @@ impl Device {
                         row.get::<_, u32>(4)?,
                         row.get::<_, Vec<u8>>(5)?,
                         Zeroizing::new(row.get::<_, Vec<u8>>(6)?),
+                        row.get::<_, bool>(7)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((id, name, identity, psk, static_version, static_key, delivery_key)) = row else {
+        let Some((id, name, identity, psk, static_version, static_key, delivery_key, blocked)) = row else {
             return Ok(None);
         };
         Ok(Some(Row {
             id,
+            blocked,
             name,
             identity: PublicIdentity::from_bytes(array(&identity)?),
             psk: SecretBytes::from_slice(&psk)?,
@@ -1144,6 +1204,71 @@ pub(crate) mod tests {
         berk.decline_request(request).unwrap();
         assert!(connect(&server, &mut ayla).is_empty());
         assert!(ayla.contacts().unwrap().is_empty() && berk.contacts().unwrap().is_empty());
+    }
+
+    /// `a` asks `b`, `b` accepts, and both settle: their ids for each other.
+    fn befriend(server: &Server, a: &mut Device, b: &mut Device) -> (ContactId, ContactId) {
+        let b_name = b.address().unwrap().split('@').next().unwrap().to_owned();
+        a.add_contact(server, &b_name).unwrap();
+        let events = connect(server, b);
+        let Some(Event::RequestReceived { request, .. }) = events.first() else {
+            panic!("{events:?}");
+        };
+        let a_in_b = b.accept_request(server, *request).unwrap();
+        settle(server, a, b);
+        let b_in_a = a
+            .contacts()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.address.starts_with(&b_name))
+            .unwrap()
+            .id;
+        (b_in_a, a_in_b)
+    }
+
+    fn delivered(device: &Device, contact: ContactId) -> Vec<bool> {
+        device.messages(contact).unwrap().iter().map(|m| m.delivered).collect()
+    }
+
+    #[test]
+    fn a_blocked_contact_can_no_longer_leave_mail() {
+        let server = Server::new();
+        let (_a, mut ayla) = device(&server, "ayla");
+        let (_b, mut berk) = device(&server, "berk");
+        let (_c, mut cem) = device(&server, "cem");
+        let (berk_in_ayla, ayla_in_berk) = befriend(&server, &mut ayla, &mut berk);
+        let (cem_in_ayla, ayla_in_cem) = befriend(&server, &mut ayla, &mut cem);
+
+        ayla.block(&server, berk_in_ayla).unwrap();
+        assert!(
+            ayla.contacts()
+                .unwrap()
+                .iter()
+                .any(|c| c.id == berk_in_ayla && c.blocked)
+        );
+        assert!(matches!(
+            ayla.send_text(&server, berk_in_ayla, "no"),
+            Err(DeviceError::Blocked)
+        ));
+        // Refused at the server: berk's text stays as sending.
+        berk.send_text(&server, ayla_in_berk, "from berk").unwrap();
+        assert!(connect(&server, &mut ayla).is_empty());
+        assert_eq!(delivered(&berk, ayla_in_berk), [false]);
+
+        // Cem's first try fails too, until the new key reaches it; then it gets through.
+        cem.send_text(&server, ayla_in_cem, "from cem").unwrap();
+        assert!(connect(&server, &mut ayla).is_empty());
+        connect(&server, &mut cem);
+        let events = connect(&server, &mut ayla);
+        assert!(matches!(events[..], [Event::MessageReceived { contact, .. }] if contact == cem_in_ayla));
+
+        // Taken back: berk gets the key, and its text arrives.
+        ayla.unblock(&server, berk_in_ayla).unwrap();
+        connect(&server, &mut berk);
+        let events = connect(&server, &mut ayla);
+        assert!(matches!(events[..], [Event::MessageReceived { contact, .. }] if contact == berk_in_ayla));
+        connect(&server, &mut berk);
+        assert_eq!(delivered(&berk, ayla_in_berk), [true]);
     }
 
     /// Stage 2 gate: after traffic the server holds only waiting ciphertext and public keys, and

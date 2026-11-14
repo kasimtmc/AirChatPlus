@@ -73,6 +73,8 @@ pub enum CoreError {
     NoSuch,
     #[error("a message must have 1 to 8192 bytes")]
     InvalidMessage,
+    #[error("the contact is blocked")]
+    Blocked,
     #[error("not a valid name")]
     InvalidName,
     #[error("not a valid server name")]
@@ -130,6 +132,7 @@ impl From<DeviceError> for CoreError {
             DeviceError::AlreadyContact => Self::AlreadyContact,
             DeviceError::NoSuch => Self::NoSuch,
             DeviceError::InvalidMessage => Self::InvalidMessage,
+            DeviceError::Blocked => Self::Blocked,
             DeviceError::Vault(VaultError::WrongCredential) => Self::WrongPin,
             DeviceError::Vault(_) => Self::CorruptRecord,
             DeviceError::Storage(_) => Self::Storage,
@@ -186,6 +189,7 @@ pub struct ContactRecord {
     pub id: i64,
     pub address: String,
     pub added_at: i64,
+    pub blocked: bool,
 }
 
 #[derive(uniffi::Record)]
@@ -326,6 +330,15 @@ impl CoreDevice {
         Ok(self.lock().decline_request(request)?)
     }
 
+    /// Blocks a contact: it can no longer leave mail, and what it sends is dropped.
+    pub fn block(&self, transport: Arc<dyn Transport>, contact: i64) -> Result<(), CoreError> {
+        Ok(self.lock().block(&Carrier(transport), contact)?)
+    }
+
+    pub fn unblock(&self, transport: Arc<dyn Transport>, contact: i64) -> Result<(), CoreError> {
+        Ok(self.lock().unblock(&Carrier(transport), contact)?)
+    }
+
     pub fn send_text(&self, transport: Arc<dyn Transport>, contact: i64, text: String) -> Result<i64, CoreError> {
         Ok(self.lock().send_text(&Carrier(transport), contact, &text)?)
     }
@@ -344,6 +357,7 @@ impl CoreDevice {
                 id: c.id,
                 address: c.address,
                 added_at: c.added_at,
+                blocked: c.blocked,
             })
             .collect())
     }

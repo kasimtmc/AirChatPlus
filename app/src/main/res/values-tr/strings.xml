@@ -56,4 +56,8 @@
     <string name="error_already_contact">Zaten kişilerinizde.</string>
     <string name="error_no_such">Böyle bir hesap yok.</string>
     <string name="error_invalid_message">Mesaj 1 ile 8192 bayt arasında olmalı.</string>
+    <string name="block">Engelle</string>
+    <string name="unblock">Engeli kaldır</string>
+    <string name="blocked_label">%1$s (engelli)</string>
+    <string name="error_blocked">Bu kişi engelli.</string>
 </resources>
