@@ -51,10 +51,14 @@ impl<K: Hash + Eq + Clone> Counter<K> {
 
 /// What a source address or a name may do.
 pub struct Limits {
-    /// Prelogins and challenges per source: cheap, but each answer is work.
+    /// Prelogins, challenges and lookups per source: cheap, but each answer is work.
     asks: Counter<IpAddr>,
     /// Registrations per source.
     registrations: Counter<IpAddr>,
+    /// Deposits of mail per source: what contacts do all day, so generous (§14.5).
+    deposits: Counter<IpAddr>,
+    /// Deposits of contact requests per source (§14.5).
+    requests: Counter<IpAddr>,
     /// Failed sign ins per source, and per name: for names with and without an account alike.
     failures_by_source: Counter<IpAddr>,
     failures_by_name: Counter<String>,
@@ -66,6 +70,8 @@ impl Default for Limits {
         Self {
             asks: Counter::new(120, MINUTE),
             registrations: Counter::new(5, 60 * MINUTE),
+            deposits: Counter::new(600, MINUTE),
+            requests: Counter::new(20, 60 * MINUTE),
             failures_by_source: Counter::new(30, 15 * MINUTE),
             failures_by_name: Counter::new(10, 15 * MINUTE),
         }
@@ -73,7 +79,8 @@ impl Default for Limits {
 }
 
 impl Limits {
-    /// A prelogin or a challenge: `Some(seconds)` to wait if over the limit; counts it otherwise.
+    /// A prelogin, a challenge or a lookup: `Some(seconds)` to wait if over the limit; counts it
+    /// otherwise.
     pub fn ask(&mut self, source: IpAddr, now: Instant) -> Option<u32> {
         let wait = self.asks.blocked(&source, now);
         if wait.is_none() {
@@ -83,9 +90,23 @@ impl Limits {
     }
 
     pub fn register(&mut self, source: IpAddr, now: Instant) -> Option<u32> {
-        let wait = self.registrations.blocked(&source, now);
+        Self::take(&mut self.registrations, source, now)
+    }
+
+    /// A deposit of mail.
+    pub fn deposit(&mut self, source: IpAddr, now: Instant) -> Option<u32> {
+        Self::take(&mut self.deposits, source, now)
+    }
+
+    /// A deposit of a contact request.
+    pub fn request(&mut self, source: IpAddr, now: Instant) -> Option<u32> {
+        Self::take(&mut self.requests, source, now)
+    }
+
+    fn take(counter: &mut Counter<IpAddr>, source: IpAddr, now: Instant) -> Option<u32> {
+        let wait = counter.blocked(&source, now);
         if wait.is_none() {
-            self.registrations.count(&source, now);
+            counter.count(&source, now);
         }
         wait
     }

@@ -1,5 +1,6 @@
-//! The account service (protocol §13): one request's bytes in, one answer's bytes out. No I/O but
-//! the store; time is given, so tests can move it.
+//! The account and mail service (protocol §13, §14): one request's bytes in, one answer's bytes
+//! out, and what a mailbox connection needs. No I/O but the store; time is given, so tests can move
+//! it.
 
 use std::{
     collections::HashMap,
@@ -18,11 +19,12 @@ use airchat_protocol::{
         pin::{self, PinParams},
         random,
     },
+    mail::{self, DELIVERY_KEY_LEN},
 };
 
 use crate::{
     limits::Limits,
-    store::{Account, Store, VERIFIER_LEN},
+    store::{Account, Store, VERIFIER_LEN, Waiting},
 };
 
 /// The parameters this server gives devices for new passwords: the least §13.2 allows.
@@ -41,6 +43,15 @@ const CHALLENGE_LIFETIME: Duration = Duration::from_secs(60);
 const MAX_CHALLENGES: usize = 100_000;
 /// How long a deleted account's name stays taken (§13.4).
 const QUARANTINE_DAYS: i64 = 30;
+/// How long mail and requests wait at most (M-5).
+pub const MAIL_DAYS: i64 = 30;
+/// Requests waiting for one account at most (§14.5).
+const MAX_REQUESTS: u64 = 50;
+/// Mail waiting for one account at most: about 160 MB of the largest mail. Beyond it a deposit is
+/// refused, so no contact can fill the server's disk.
+const MAX_MAIL: u64 = 10_000;
+/// What a mailbox connection sends at once at most.
+pub const WAITING_BATCH: u32 = 64;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServiceError {
@@ -58,6 +69,9 @@ pub struct Service {
     secret: [u8; 32],
     challenges: HashMap<[u8; NONCE_LEN], Instant>,
     limits: Limits,
+    /// Accounts whose mailbox connections should look again since [`Service::take_changes`] last
+    /// ran: something was deposited for them, or a session of theirs ended.
+    changes: Vec<String>,
 }
 
 type Outcome = Result<Answer, ServiceError>;
@@ -94,6 +108,7 @@ impl Service {
             secret,
             challenges: HashMap::new(),
             limits: Limits::default(),
+            changes: Vec::new(),
         })
     }
 
@@ -140,7 +155,123 @@ impl Service {
             Request::Register(register) => self.register(register, source, now, today),
             Request::SignIn(sign_in) => self.sign_in(sign_in, source, now, today),
             Request::Authorized(authorized) => self.authorized(authorized, source, now, today),
+            Request::Lookup { name } => {
+                if let Some(seconds) = self.limits.ask(source, now) {
+                    return wait(seconds);
+                }
+                let account = self.store.account(&name)?;
+                Ok(match (account, self.store.static_key(&name)?) {
+                    (Some(account), Some(static_key)) => Answer::Keys {
+                        identity: account.identity,
+                        static_key,
+                    },
+                    _ => Answer::Failure {
+                        failure: Failure::Refused,
+                        retry_after: 0,
+                    },
+                })
+            }
+            Request::Deposit {
+                name,
+                delivery_key,
+                mail,
+            } => self.deposit(&name, &delivery_key, &mail, source, now, today),
+            Request::DepositRequest { name, request } => {
+                if let Some(seconds) = self.limits.request(source, now) {
+                    return wait(seconds);
+                }
+                if self.store.account(&name)?.is_none() || self.store.waiting_count(&name, true)? >= MAX_REQUESTS {
+                    return refuse(Failure::Refused);
+                }
+                self.store.deposit(&name, true, &request, today)?;
+                self.changes.push(name);
+                Ok(Answer::Done)
+            }
         }
+    }
+
+    /// Mail for `name`, if it shows the account's delivery key (§14.4). An unknown name and a wrong
+    /// key are refused alike, after the same hash.
+    fn deposit(
+        &mut self,
+        name: &str,
+        delivery_key: &SecretBytes<DELIVERY_KEY_LEN>,
+        body: &[u8],
+        source: IpAddr,
+        now: Instant,
+        today: i64,
+    ) -> Outcome {
+        if let Some(seconds) = self.limits.deposit(source, now) {
+            return wait(seconds);
+        }
+        let shown = mail::delivery_key_hash(delivery_key);
+        let expected = self.store.delivery_key_hash(name)?;
+        let matches = expected.is_some_and(|expected| equal_in_constant_time(&shown, &expected));
+        if !matches || self.store.waiting_count(name, false)? >= MAX_MAIL {
+            return refuse(Failure::Refused);
+        }
+        self.store.deposit(name, false, body, today)?;
+        self.changes.push(name.to_owned());
+        Ok(Answer::Done)
+    }
+
+    /// The accounts whose mailbox connections should look again (new mail, or a session ended)
+    /// since the last call.
+    pub fn take_changes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.changes)
+    }
+
+    /// A challenge for a mailbox connection to answer (§14.6).
+    pub fn mailbox_challenge(&mut self, now: Instant) -> Result<[u8; NONCE_LEN], ServiceError> {
+        self.new_challenge(now)
+    }
+
+    /// Checks a mailbox connection's first frame, answering `nonce`: the account's name and the
+    /// session's token hash, to check later that the session still holds.
+    pub fn open_mailbox(
+        &mut self,
+        authorized: &Authorized,
+        nonce: &[u8; NONCE_LEN],
+        now: Instant,
+        today: i64,
+    ) -> Result<(String, [u8; 32]), Failure> {
+        let token_hash = sha256(&[authorized.token.expose()]);
+        let session = self.store.session(&token_hash).map_err(|_| Failure::Malformed)?;
+        let Some(session) = session else {
+            return Err(Failure::SessionRefused);
+        };
+        if !matches!(authorized.action, Action::OpenMailbox) || authorized.nonce != *nonce {
+            return Err(Failure::Malformed);
+        }
+        if !authorized.verify(&session.identity, &self.server) {
+            return Err(Failure::SessionRefused);
+        }
+        if !self.take_challenge(nonce, now) {
+            return Err(Failure::ChallengeExpired);
+        }
+        self.store
+            .touch_session(&token_hash, today)
+            .map_err(|_| Failure::Malformed)?;
+        Ok((session.name, token_hash))
+    }
+
+    /// Whether the session a mailbox connection opened with still holds.
+    pub fn session_holds(&self, token_hash: &[u8; 32]) -> bool {
+        self.store.session(token_hash).is_ok_and(|session| session.is_some())
+    }
+
+    /// What waits for `name` after the id `after`.
+    pub fn waiting(&self, name: &str, after: i64) -> Result<Vec<Waiting>, ServiceError> {
+        Ok(self.store.waiting(name, after, WAITING_BATCH)?)
+    }
+
+    pub fn taken(&self, name: &str, id: i64) -> Result<(), ServiceError> {
+        Ok(self.store.taken(name, id)?)
+    }
+
+    /// Deletes mail and requests older than [`MAIL_DAYS`]; run it daily.
+    pub fn expire(&self, today: i64) -> Result<(), ServiceError> {
+        Ok(self.store.expire(today - MAIL_DAYS, today)?)
     }
 
     fn register(&mut self, register: Register, source: IpAddr, now: Instant, today: i64) -> Outcome {
@@ -201,6 +332,7 @@ impl Service {
         let replaced = account.identity != sign_in.identity;
         if replaced {
             self.store.replace_identity(&account.name, &sign_in.identity)?;
+            self.changes.push(account.name.clone());
         }
         let token = self.new_session(&account.name, &sign_in.identity, today)?;
         Ok(Answer::Session { token, replaced })
@@ -219,7 +351,10 @@ impl Service {
         }
         self.store.touch_session(&token_hash, today)?;
         match &authorized.action {
-            Action::SignOut => self.store.delete_session(&token_hash)?,
+            Action::SignOut => {
+                self.store.delete_session(&token_hash)?;
+                self.changes.push(session.name.clone());
+            }
             Action::Delete { auth_key } | Action::ChangePassword { auth_key, .. } => {
                 if let Some(seconds) = self.limits.may_try(source, &session.name, now) {
                     return wait(seconds);
@@ -242,7 +377,22 @@ impl Service {
                     }
                     _ => self.store.delete_account(&session.name, today + QUARANTINE_DAYS)?,
                 }
+                self.changes.push(session.name.clone());
             }
+            Action::PublishStaticKey(key) => {
+                if !key.vouched_by(&session.identity) {
+                    return refuse(Failure::Malformed);
+                }
+                // Only newer versions; the same one again is a harmless repeat.
+                match self.store.static_key(&session.name)? {
+                    Some(held) if held.version > key.version => return refuse(Failure::Refused),
+                    Some(held) if held.version == key.version && held != *key => return refuse(Failure::Refused),
+                    _ => self.store.set_static_key(&session.name, key)?,
+                }
+            }
+            Action::SetDeliveryKey { hash } => self.store.set_delivery_key_hash(&session.name, hash)?,
+            // Only as the first frame of a mailbox connection.
+            Action::OpenMailbox => return refuse(Failure::Malformed),
         }
         Ok(Answer::Done)
     }
@@ -319,7 +469,11 @@ fn new_verifier(auth_key: &SecretBytes<AUTH_KEY_LEN>) -> Result<([u8; VERIFIER_L
 mod tests {
     use std::net::Ipv4Addr;
 
-    use airchat_protocol::identity::Identity;
+    use airchat_protocol::{
+        crypto::kem::DecapsulationKey,
+        identity::Identity,
+        mail::{REQUEST_LEN, SignedStaticKey},
+    };
 
     use super::*;
 
@@ -384,6 +538,38 @@ mod tests {
                 Authorized::new(me, SERVER, token.clone(), nonce, action).unwrap(),
             ))
         }
+
+        /// An account with a published static key (version `version`) and delivery key `byte`.
+        fn mail_account(&mut self, me: &Identity, name: &str, byte: u8) -> SecretBytes<32> {
+            let session = token(self.register(me, name, byte));
+            assert!(matches!(
+                self.act(me, &session, Action::PublishStaticKey(static_key(me, 1))),
+                Answer::Done
+            ));
+            let hash = mail::delivery_key_hash(&key(byte));
+            assert!(matches!(
+                self.act(me, &session, Action::SetDeliveryKey { hash }),
+                Answer::Done
+            ));
+            session
+        }
+
+        fn deposit(&mut self, name: &str, byte: u8, mail: Vec<u8>) -> Answer {
+            self.send(Request::Deposit {
+                name: name.into(),
+                delivery_key: key(byte),
+                mail,
+            })
+        }
+
+        fn lookup(&mut self, name: &str) -> Answer {
+            self.send(Request::Lookup { name: name.into() })
+        }
+    }
+
+    fn static_key(me: &Identity, version: u32) -> SignedStaticKey {
+        let kem = DecapsulationKey::from_seed(SecretBytes::from_slice(&[version as u8; 32]).unwrap()).unwrap();
+        SignedStaticKey::new(me, version, kem.encapsulation_key())
     }
 
     fn token(answer: Answer) -> SecretBytes<32> {
@@ -560,8 +746,192 @@ mod tests {
         assert!(!dump.iter().any(|value| value == me.public().as_bytes()), "no key left");
     }
 
-    /// The gate of stage 1: after registrations and sign ins the database holds only what
-    /// docs/architecture.md §3 lists, and never an auth key, a token or an address.
+    #[test]
+    fn lookups_give_published_keys_only() {
+        let mut net = Net::new();
+        let me = identity(1);
+        let session = token(net.register(&me, "kasim", 1));
+        assert_eq!(failure(net.lookup("kasim")), Failure::Refused, "nothing published yet");
+        assert_eq!(failure(net.lookup("nobody")), Failure::Refused);
+        assert!(matches!(
+            net.act(&me, &session, Action::PublishStaticKey(static_key(&me, 2))),
+            Answer::Done
+        ));
+        match net.lookup("kasim") {
+            Answer::Keys { identity, static_key } => {
+                assert_eq!(identity, me.public());
+                assert_eq!(static_key.version, 2);
+                assert!(static_key.vouched_by(&me.public()));
+            }
+            other => panic!("{other:?}"),
+        }
+        // Not a key someone else signed, nor an older version.
+        assert_eq!(
+            failure(net.act(&me, &session, Action::PublishStaticKey(static_key(&identity(2), 3)))),
+            Failure::Malformed
+        );
+        assert_eq!(
+            failure(net.act(&me, &session, Action::PublishStaticKey(static_key(&me, 1)))),
+            Failure::Refused
+        );
+        assert!(
+            matches!(
+                net.act(&me, &session, Action::PublishStaticKey(static_key(&me, 2))),
+                Answer::Done
+            ),
+            "the same again is a repeat"
+        );
+    }
+
+    #[test]
+    fn deposits_need_the_delivery_key_and_refuse_alike() {
+        let mut net = Net::new();
+        let me = identity(1);
+        net.mail_account(&me, "kasim", 7);
+        assert_eq!(
+            failure(net.deposit("kasim", 8, vec![0; 2048])),
+            Failure::Refused,
+            "wrong key"
+        );
+        assert_eq!(
+            failure(net.deposit("nobody", 7, vec![0; 2048])),
+            Failure::Refused,
+            "no account"
+        );
+        assert!(net.service.take_changes().is_empty());
+        assert!(matches!(net.deposit("kasim", 7, vec![1; 2048]), Answer::Done));
+        assert!(matches!(net.deposit("kasim", 7, vec![2; 4096]), Answer::Done));
+        assert_eq!(net.service.take_changes(), ["kasim", "kasim"]);
+        let waiting = net.service.waiting("kasim", 0).unwrap();
+        assert_eq!(waiting.len(), 2);
+        assert!(matches!(&waiting[0], Waiting::Mail { mail, .. } if mail == &vec![1; 2048]));
+    }
+
+    #[test]
+    fn requests_are_limited_per_account() {
+        let mut net = Net::new();
+        net.register(&identity(1), "kasim", 1);
+        for i in 0..MAX_REQUESTS {
+            net.source = IpAddr::V4(Ipv4Addr::new(198, 51, 100, i as u8));
+            let request = Request::DepositRequest {
+                name: "kasim".into(),
+                request: vec![i as u8; REQUEST_LEN],
+            };
+            assert!(matches!(net.send(request), Answer::Done), "request {i}");
+        }
+        let one_more = Request::DepositRequest {
+            name: "kasim".into(),
+            request: vec![0; REQUEST_LEN],
+        };
+        assert_eq!(failure(net.send(one_more.clone())), Failure::Refused);
+        let unknown = Request::DepositRequest {
+            name: "nobody".into(),
+            request: vec![0; REQUEST_LEN],
+        };
+        assert_eq!(failure(net.send(unknown)), Failure::Refused, "alike");
+        // And per source.
+        net.source = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
+        net.register(&identity(2), "ayse", 2);
+        let to_ayse = Request::DepositRequest {
+            name: "ayse".into(),
+            request: vec![0; REQUEST_LEN],
+        };
+        for _ in 0..20 {
+            assert!(matches!(net.send(to_ayse.clone()), Answer::Done));
+        }
+        assert_eq!(failure(net.send(to_ayse)), Failure::TooManyAttempts);
+    }
+
+    #[test]
+    fn a_mailbox_opens_with_its_session_and_takes_only_its_own() {
+        let mut net = Net::new();
+        let me = identity(1);
+        let session = net.mail_account(&me, "kasim", 7);
+        let other = identity(2);
+        let other_session = net.mail_account(&other, "ayse", 8);
+        net.deposit("kasim", 7, vec![1; 2048]);
+        net.deposit("ayse", 8, vec![2; 2048]);
+        let open = |net: &mut Net, who: &Identity, token: &SecretBytes<32>, action: Action| {
+            let nonce = net.service.mailbox_challenge(net.now).unwrap();
+            let authorized = Authorized::new(who, SERVER, token.clone(), nonce, action).unwrap();
+            net.service.open_mailbox(&authorized, &nonce, net.now, TODAY)
+        };
+        assert_eq!(open(&mut net, &me, &session, Action::SignOut), Err(Failure::Malformed));
+        assert_eq!(
+            open(&mut net, &other, &session, Action::OpenMailbox),
+            Err(Failure::SessionRefused),
+            "the token without its key"
+        );
+        let (name, token_hash) = open(&mut net, &me, &session, Action::OpenMailbox).unwrap();
+        assert_eq!(name, "kasim");
+        assert!(net.service.session_holds(&token_hash));
+        // A nonce issued for another connection does not open this one.
+        let nonce = net.service.mailbox_challenge(net.now).unwrap();
+        let elsewhere = net.service.mailbox_challenge(net.now).unwrap();
+        let authorized = Authorized::new(&me, SERVER, session.clone(), elsewhere, Action::OpenMailbox).unwrap();
+        assert_eq!(
+            net.service.open_mailbox(&authorized, &nonce, net.now, TODAY),
+            Err(Failure::Malformed)
+        );
+
+        let ayse_mail = match &net.service.waiting("ayse", 0).unwrap()[0] {
+            Waiting::Mail { id, .. } => *id,
+            other => panic!("{other:?}"),
+        };
+        net.service.taken("kasim", ayse_mail).unwrap();
+        assert_eq!(net.service.waiting("ayse", 0).unwrap().len(), 1, "not kasim's to take");
+        net.service.taken("ayse", ayse_mail).unwrap();
+        assert!(net.service.waiting("ayse", 0).unwrap().is_empty());
+
+        assert!(matches!(net.act(&me, &session, Action::SignOut), Answer::Done));
+        assert!(
+            !net.service.session_holds(&token_hash),
+            "a closed session closes its mailbox"
+        );
+        assert!(matches!(net.act(&other, &other_session, Action::SignOut), Answer::Done));
+    }
+
+    #[test]
+    fn a_new_device_starts_with_an_empty_mailbox() {
+        let mut net = Net::new();
+        let old = identity(1);
+        net.mail_account(&old, "kasim", 7);
+        net.deposit("kasim", 7, vec![1; 2048]);
+        net.send(Request::DepositRequest {
+            name: "kasim".into(),
+            request: vec![0; REQUEST_LEN],
+        });
+        token(net.sign_in(&identity(2), "kasim", 7));
+        assert!(
+            net.service.waiting("kasim", 0).unwrap().is_empty(),
+            "sealed to the old keys"
+        );
+        assert_eq!(
+            failure(net.lookup("kasim")),
+            Failure::Refused,
+            "the old static key went too"
+        );
+        assert_eq!(
+            failure(net.deposit("kasim", 7, vec![1; 2048])),
+            Failure::Refused,
+            "and the old delivery key"
+        );
+    }
+
+    #[test]
+    fn mail_waits_thirty_days_at_most() {
+        let mut net = Net::new();
+        net.mail_account(&identity(1), "kasim", 7);
+        net.deposit("kasim", 7, vec![1; 2048]);
+        net.service.expire(TODAY + MAIL_DAYS).unwrap();
+        assert_eq!(net.service.waiting("kasim", 0).unwrap().len(), 1, "thirty days");
+        net.service.expire(TODAY + MAIL_DAYS + 1).unwrap();
+        assert!(net.service.waiting("kasim", 0).unwrap().is_empty());
+    }
+
+    /// The gates of stages 1 and 2: after registrations, sign ins and mail the database holds only
+    /// what docs/architecture.md §3 lists (waiting ciphertext and public keys), and never an auth
+    /// key, a token, a delivery key or an address.
     #[test]
     fn the_database_holds_only_what_it_may() {
         let mut net = Net::new();
@@ -569,6 +939,8 @@ mod tests {
         let session = token(net.register(&me, "kasim", 1));
         token(net.sign_in(&me, "kasim", 1));
         net.sign_in(&me, "kasim", 9);
+        net.mail_account(&identity(2), "ayse", 7);
+        net.deposit("ayse", 7, vec![0xee; 2048]);
         let schema: Vec<(String, Vec<String>)> = net.service.store.schema();
         let expected = [
             (
@@ -585,9 +957,13 @@ mod tests {
                     "created_day",
                 ][..],
             ),
+            ("delivery_keys", &["name", "hash"][..]),
+            ("mailbox", &["id", "name", "request", "body", "arrived_day"][..]),
             ("meta", &["key", "value"][..]),
             ("quarantine", &["name", "until_day"][..]),
             ("sessions", &["token_hash", "name", "identity", "last_day"][..]),
+            ("sqlite_sequence", &["name", "seq"][..]),
+            ("static_keys", &["name", "version", "key", "signature"][..]),
         ];
         assert_eq!(
             schema,
@@ -602,6 +978,7 @@ mod tests {
                 .any(|value| value.windows(needle.len()).any(|w| w == needle))
         };
         assert!(!contains(key(1).expose()), "no auth key");
+        assert!(!contains(key(7).expose()), "no delivery key");
         assert!(!contains(session.expose()), "no token");
         assert!(!contains(b"192.0.2.1") && !contains(&[192, 0, 2, 1]), "no address");
     }

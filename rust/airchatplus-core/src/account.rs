@@ -209,7 +209,10 @@ fn exchange(transport: &dyn Transport, request: &Request) -> Result<Answer, Clie
             Failure::TooManyAttempts => ClientError::TooManyAttempts { retry_after },
             Failure::InvalidName => ClientError::InvalidName,
             Failure::SessionRefused => ClientError::SessionRefused,
-            Failure::Malformed | Failure::ChallengeExpired | Failure::ParamsRefused => ClientError::Protocol,
+            // Refused (§14) answers mail requests only, which this module does not make.
+            Failure::Malformed | Failure::ChallengeExpired | Failure::ParamsRefused | Failure::Refused => {
+                ClientError::Protocol
+            }
         }),
         answer => Ok(answer),
     }

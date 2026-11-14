@@ -1,12 +1,14 @@
-//! What the server keeps (docs/architecture.md §3), in SQLite: accounts and sessions, and the names
-//! of deleted accounts while they wait to be free again. Nothing about addresses, times beyond the
-//! day, or anyone's contacts.
+//! What the server keeps (docs/architecture.md §3), in SQLite: accounts and sessions, the names of
+//! deleted accounts while they wait to be free again, each account's newest static key and the hash
+//! of its delivery key, and the mail and requests waiting for it. Nothing about addresses, senders,
+//! times beyond the day, or anyone's contacts.
 
 use std::path::Path;
 
 use airchat_protocol::{
     account::{Params, SALT_LEN},
     identity::PublicIdentity,
+    mail::SignedStaticKey,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -27,6 +29,13 @@ pub struct Account {
 pub struct Session {
     pub name: String,
     pub identity: PublicIdentity,
+}
+
+/// What waits in a mailbox (§14.6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Waiting {
+    Mail { id: i64, mail: Vec<u8> },
+    Request { id: i64, request: Vec<u8> },
 }
 
 pub struct Store {
@@ -72,7 +81,25 @@ impl Store {
              CREATE TABLE IF NOT EXISTS quarantine (
                  name TEXT PRIMARY KEY,
                  until_day INTEGER NOT NULL
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS static_keys (
+                 name TEXT PRIMARY KEY REFERENCES accounts(name) ON DELETE CASCADE,
+                 version INTEGER NOT NULL,
+                 key BLOB NOT NULL,
+                 signature BLOB NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS delivery_keys (
+                 name TEXT PRIMARY KEY REFERENCES accounts(name) ON DELETE CASCADE,
+                 hash BLOB NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS mailbox (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 name TEXT NOT NULL REFERENCES accounts(name) ON DELETE CASCADE,
+                 request INTEGER NOT NULL,
+                 body BLOB NOT NULL,
+                 arrived_day INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS mailbox_by_name ON mailbox (name, id);",
         )?;
         Ok(Self { db })
     }
@@ -177,12 +204,111 @@ impl Store {
     }
 
     /// Makes `identity` the account's key (a new device, A-5) and ends every session of the old one.
+    /// A new device (A-5): its key, and nothing of the old device's: no sessions, no static key or
+    /// delivery key, and no mail or requests, which were sealed to the old device's keys.
     pub fn replace_identity(&self, name: &str, identity: &PublicIdentity) -> rusqlite::Result<()> {
         self.db.execute(
             "UPDATE accounts SET identity = ?2 WHERE name = ?1",
             params![name, &identity.as_bytes()[..]],
         )?;
-        self.db.execute("DELETE FROM sessions WHERE name = ?1", [name])?;
+        for table in ["sessions", "static_keys", "delivery_keys", "mailbox"] {
+            self.db
+                .execute(&format!("DELETE FROM {table} WHERE name = ?1"), [name])?;
+        }
+        Ok(())
+    }
+
+    pub fn static_key(&self, name: &str) -> rusqlite::Result<Option<SignedStaticKey>> {
+        let row: Option<(u32, Vec<u8>, Vec<u8>)> = self
+            .db
+            .query_row(
+                "SELECT version, key, signature FROM static_keys WHERE name = ?1",
+                [name],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        Ok(row.and_then(|(version, key, signature)| {
+            Some(SignedStaticKey {
+                version,
+                key: airchat_protocol::crypto::kem::EncapsulationKey::from_bytes(&key).ok()?,
+                signature: signature.try_into().ok()?,
+            })
+        }))
+    }
+
+    pub fn set_static_key(&self, name: &str, key: &SignedStaticKey) -> rusqlite::Result<()> {
+        self.db.execute(
+            "INSERT OR REPLACE INTO static_keys (name, version, key, signature) VALUES (?1, ?2, ?3, ?4)",
+            params![name, key.version, &key.key.as_bytes()[..], &key.signature[..]],
+        )?;
+        Ok(())
+    }
+
+    pub fn delivery_key_hash(&self, name: &str) -> rusqlite::Result<Option<[u8; 32]>> {
+        self.db
+            .query_row("SELECT hash FROM delivery_keys WHERE name = ?1", [name], |row| {
+                blob(row, 0)
+            })
+            .optional()
+    }
+
+    pub fn set_delivery_key_hash(&self, name: &str, hash: &[u8; 32]) -> rusqlite::Result<()> {
+        self.db.execute(
+            "INSERT OR REPLACE INTO delivery_keys (name, hash) VALUES (?1, ?2)",
+            params![name, &hash[..]],
+        )?;
+        Ok(())
+    }
+
+    /// Leaves mail (`request` false) or a request for `name`; returns its id.
+    pub fn deposit(&self, name: &str, request: bool, body: &[u8], today: i64) -> rusqlite::Result<i64> {
+        self.db.execute(
+            "INSERT INTO mailbox (name, request, body, arrived_day) VALUES (?1, ?2, ?3, ?4)",
+            params![name, request, body, today],
+        )?;
+        Ok(self.db.last_insert_rowid())
+    }
+
+    /// How much mail (`request` false) or how many requests wait for `name`.
+    pub fn waiting_count(&self, name: &str, request: bool) -> rusqlite::Result<u64> {
+        let count: i64 = self.db.query_row(
+            "SELECT count(*) FROM mailbox WHERE name = ?1 AND request = ?2",
+            params![name, request],
+            |row| row.get(0),
+        )?;
+        Ok(count.unsigned_abs())
+    }
+
+    /// What waits for `name` with an id above `after`, oldest first, at most `limit` of it.
+    pub fn waiting(&self, name: &str, after: i64, limit: u32) -> rusqlite::Result<Vec<Waiting>> {
+        let mut statement = self
+            .db
+            .prepare("SELECT id, request, body FROM mailbox WHERE name = ?1 AND id > ?2 ORDER BY id LIMIT ?3")?;
+        statement
+            .query_map(params![name, after, limit], |row| {
+                let (id, request, body): (i64, bool, Vec<u8>) = (row.get(0)?, row.get(1)?, row.get(2)?);
+                Ok(if request {
+                    Waiting::Request { id, request: body }
+                } else {
+                    Waiting::Mail { id, mail: body }
+                })
+            })?
+            .collect()
+    }
+
+    /// Deletes what `name`'s device took; another account's id deletes nothing.
+    pub fn taken(&self, name: &str, id: i64) -> rusqlite::Result<()> {
+        self.db
+            .execute("DELETE FROM mailbox WHERE name = ?1 AND id = ?2", params![name, id])?;
+        Ok(())
+    }
+
+    /// Deletes what waited since before `before_day` (M-5), and frees names whose quarantine ended.
+    pub fn expire(&self, before_day: i64, today: i64) -> rusqlite::Result<()> {
+        self.db
+            .execute("DELETE FROM mailbox WHERE arrived_day < ?1", [before_day])?;
+        self.db
+            .execute("DELETE FROM quarantine WHERE until_day < ?1", [today])?;
         Ok(())
     }
 

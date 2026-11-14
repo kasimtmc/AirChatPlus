@@ -6,28 +6,13 @@
 //! airchatplus-server --server dev.local --insecure-http [--listen 0.0.0.0:8080]   (development only)
 //! ```
 //!
-//! It logs nothing about requests: no addresses, no names, no times (requirement S-5). Rate limits
-//! use source addresses in memory, so run it directly, not behind a proxy that hides them.
+//! Accounts on `POST /v1/account`, mailboxes on the WebSocket `/v1/mailbox`. It logs nothing about
+//! requests: no addresses, no names, no times (requirement S-5). Rate limits use source addresses in
+//! memory, so run it directly, not behind a proxy that hides them.
 
-use std::{
-    net::SocketAddr,
-    path::PathBuf,
-    sync::{Arc, Mutex},
-    time::{Instant, SystemTime, UNIX_EPOCH},
-};
+use std::{net::SocketAddr, path::PathBuf};
 
-use airchatplus_server::{service::Service, store::Store};
-use axum::{
-    Router,
-    body::Bytes,
-    extract::{ConnectInfo, DefaultBodyLimit, State},
-    http::header,
-    response::IntoResponse,
-    routing::post,
-};
-
-/// The largest request of §13: a sign in with a re-key.
-const MAX_BODY: usize = 1024;
+use airchatplus_server::{http, service::Service, store::Store};
 
 struct Config {
     server: String,
@@ -65,26 +50,6 @@ fn config() -> Result<Config, String> {
     })
 }
 
-type Shared = Arc<Mutex<Service>>;
-
-async fn account(
-    State(service): State<Shared>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    body: Bytes,
-) -> impl IntoResponse {
-    // Slow hashes run here: off the async workers.
-    let answer = tokio::task::spawn_blocking(move || {
-        let today = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs() / 86_400);
-        let mut service = service.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        service.handle(&body, peer.ip(), Instant::now(), i64::try_from(today).unwrap_or(0))
-    })
-    .await
-    .unwrap_or_default();
-    ([(header::CONTENT_TYPE, "application/octet-stream")], answer)
-}
-
 #[tokio::main]
 async fn main() {
     let config = match config() {
@@ -98,17 +63,13 @@ async fn main() {
         .map_err(|e| e.to_string())
         .and_then(|store| Service::new(config.server.clone(), store).map_err(|e| e.to_string()));
     let service = match service {
-        Ok(service) => Arc::new(Mutex::new(service)),
+        Ok(service) => service,
         Err(problem) => {
             eprintln!("airchatplus-server: {problem}");
             std::process::exit(1);
         }
     };
-    let app = Router::new()
-        .route("/v1/account", post(account))
-        .layer(DefaultBodyLimit::max(MAX_BODY))
-        .with_state(service)
-        .into_make_service_with_connect_info::<SocketAddr>();
+    let app = http::app(service).into_make_service_with_connect_info::<SocketAddr>();
     eprintln!("airchatplus-server: {} on {}", config.server, config.listen);
     let served = match config.tls {
         Some((cert, key)) => match axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key).await {

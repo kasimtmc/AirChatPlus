@@ -44,15 +44,17 @@ AirChatPlus/
 |---|---|---|
 | accounts | username, identity public key, auth salt and parameters, slow hash of the auth key, created | sign-in, lookup |
 | sessions | hash of the session token, the device key it is bound to, last used day | staying signed in |
-| prekeys | signed static key, one-time prekeys (public) | sealing to an offline device |
-| access | the hash of the account's current delivery key (C-5) | refusing strangers' envelopes |
-| mailbox | recipient, envelope (padded ciphertext), arrived day | waiting until taken, ≤ 30 days |
-| requests | recipient, contact request (sealed), arrived day | adding by username |
+| static_keys | the account's newest static key, signed by its identity key | lookups, contact requests (protocol §14.1) |
+| delivery_keys | the hash of the account's current delivery key (C-5) | refusing strangers' mail (§14.4) |
+| mailbox | recipient, mail or contact request (padded ciphertext), arrived day | waiting until taken, ≤ 30 days (§14.5) |
 | log | the transparency log's entries and signed heads | key transparency (F-4) |
 | limits | counters per account and per source, in memory, short-lived | rate limits |
 
 Not held, ever: IP addresses past the request, senders, contact lists, groups, delivered envelopes,
 access logs. Times are kept to the day where a time is needed at all.
+
+One-time prekeys are not held either: contacts hand them to each other inside mail (protocol §14.7),
+so a server can neither hand one out twice nor count how fast they go.
 
 ## 4. Flows
 
