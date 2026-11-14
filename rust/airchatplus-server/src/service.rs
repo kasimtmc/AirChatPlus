@@ -50,6 +50,8 @@ const MAX_REQUESTS: u64 = 50;
 /// Mail waiting for one account at most: about 160 MB of the largest mail. Beyond it a deposit is
 /// refused, so no contact can fill the server's disk.
 const MAX_MAIL: u64 = 10_000;
+/// Group delivery keys one account holds at most, besides its contacts' one (§16.2).
+const MAX_GROUP_DELIVERY_KEYS: u64 = 64;
 /// What a mailbox connection sends at once at most.
 pub const WAITING_BATCH: u32 = 64;
 
@@ -190,8 +192,8 @@ impl Service {
         }
     }
 
-    /// Mail for `name`, if it shows the account's delivery key (§14.4). An unknown name and a wrong
-    /// key are refused alike, after the same hash.
+    /// Mail for `name`, if it shows one of the account's delivery keys (§14.4, §16.2). An unknown
+    /// name and a wrong key are refused alike, after the same hash and lookups.
     fn deposit(
         &mut self,
         name: &str,
@@ -206,8 +208,9 @@ impl Service {
         }
         let shown = mail::delivery_key_hash(delivery_key);
         let expected = self.store.delivery_key_hash(name)?;
-        let matches = expected.is_some_and(|expected| equal_in_constant_time(&shown, &expected));
-        if !matches || self.store.waiting_count(name, false)? >= MAX_MAIL {
+        let contacts = expected.is_some_and(|expected| equal_in_constant_time(&shown, &expected));
+        let group = self.store.has_group_delivery_key(name, &shown)?;
+        if !(contacts || group) || self.store.waiting_count(name, false)? >= MAX_MAIL {
             return refuse(Failure::Refused);
         }
         self.store.deposit(name, false, body, today)?;
@@ -402,6 +405,14 @@ impl Service {
                 }
             }
             Action::SetDeliveryKey { hash } => self.store.set_delivery_key_hash(&session.name, hash)?,
+            Action::AddDeliveryKey { hash } => {
+                let held = self.store.has_group_delivery_key(&session.name, hash)?;
+                if !held && self.store.group_delivery_key_count(&session.name)? >= MAX_GROUP_DELIVERY_KEYS {
+                    return refuse(Failure::Refused);
+                }
+                self.store.add_group_delivery_key(&session.name, hash)?;
+            }
+            Action::RemoveDeliveryKey { hash } => self.store.remove_group_delivery_key(&session.name, hash)?,
             // Only as the first frame of a mailbox connection.
             Action::OpenMailbox => return refuse(Failure::Malformed),
         }
@@ -795,6 +806,34 @@ mod tests {
     }
 
     #[test]
+    fn group_delivery_keys_are_added_counted_and_removed() {
+        let mut net = Net::new();
+        let me = identity(1);
+        let session = net.mail_account(&me, "kasim", 7);
+        let add = |byte: u8| Action::AddDeliveryKey {
+            hash: mail::delivery_key_hash(&key(byte)),
+        };
+        assert!(matches!(net.act(&me, &session, add(20)), Answer::Done));
+        assert!(matches!(net.deposit("kasim", 20, vec![1; 2048]), Answer::Done));
+        // The contacts' key still works beside it.
+        assert!(matches!(net.deposit("kasim", 7, vec![2; 2048]), Answer::Done));
+        let remove = Action::RemoveDeliveryKey {
+            hash: mail::delivery_key_hash(&key(20)),
+        };
+        assert!(matches!(net.act(&me, &session, remove), Answer::Done));
+        assert_eq!(failure(net.deposit("kasim", 20, vec![3; 2048])), Failure::Refused);
+        // At most 64; adding one held again is a harmless repeat.
+        for byte in 100..164 {
+            assert!(matches!(net.act(&me, &session, add(byte)), Answer::Done));
+        }
+        assert_eq!(failure(net.act(&me, &session, add(200))), Failure::Refused);
+        assert!(matches!(net.act(&me, &session, add(100)), Answer::Done));
+        // Another account's key opens nothing here.
+        net.mail_account(&identity(2), "ayse", 8);
+        assert_eq!(failure(net.deposit("ayse", 100, vec![4; 2048])), Failure::Refused);
+    }
+
+    #[test]
     fn deposits_need_the_delivery_key_and_refuse_alike() {
         let mut net = Net::new();
         let me = identity(1);
@@ -969,6 +1008,7 @@ mod tests {
                 ][..],
             ),
             ("delivery_keys", &["name", "hash"][..]),
+            ("group_delivery_keys", &["name", "hash"][..]),
             ("mailbox", &["id", "name", "request", "body", "arrived_day"][..]),
             ("meta", &["key", "value"][..]),
             ("quarantine", &["name", "until_day"][..]),

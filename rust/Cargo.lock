@@ -13,8 +13,8 @@ dependencies = [
 
 [[package]]
 name = "airchat-protocol"
-version = "0.4.0"
-source = "git+https://github.com/kasimtmc/airchat-protocol?tag=v0.4.0#a5bcf1734e212ac0f9234d09284c71302b1af23e"
+version = "0.5.1"
+source = "git+https://github.com/kasimtmc/airchat-protocol?tag=v0.5.1#8946cad38c6374fd9e77c7b469df45b537caf57b"
 dependencies = [
  "argon2",
  "getrandom 0.4.3",
@@ -34,8 +34,8 @@ dependencies = [
 
 [[package]]
 name = "airchat-storage"
-version = "0.1.1"
-source = "git+https://github.com/kasimtmc/airchat-storage?tag=v0.1.1#de1b4eabeb5b81a3f11da7ecd58504c67dbb5917"
+version = "0.1.2"
+source = "git+https://github.com/kasimtmc/airchat-storage?tag=v0.1.2#734e75a4769fb44bd0831b1a0ac3c19e077b128a"
 dependencies = [
  "airchat-protocol",
  "rusqlite",
@@ -1909,7 +1909,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

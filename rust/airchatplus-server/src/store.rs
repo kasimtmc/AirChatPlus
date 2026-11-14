@@ -1,6 +1,6 @@
 //! What the server keeps (docs/architecture.md §3), in SQLite: accounts and sessions, the names of
-//! deleted accounts while they wait to be free again, each account's newest static key and the hash
-//! of its delivery key, and the mail and requests waiting for it. Nothing about addresses, senders,
+//! deleted accounts while they wait to be free again, each account's newest static key and the hashes
+//! of its delivery keys, and the mail and requests waiting for it. Nothing about addresses, senders,
 //! times beyond the day, or anyone's contacts.
 
 use std::path::Path;
@@ -91,6 +91,11 @@ impl Store {
              CREATE TABLE IF NOT EXISTS delivery_keys (
                  name TEXT PRIMARY KEY REFERENCES accounts(name) ON DELETE CASCADE,
                  hash BLOB NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS group_delivery_keys (
+                 name TEXT NOT NULL REFERENCES accounts(name) ON DELETE CASCADE,
+                 hash BLOB NOT NULL,
+                 PRIMARY KEY (name, hash)
              );
              CREATE TABLE IF NOT EXISTS mailbox (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -211,7 +216,13 @@ impl Store {
             "UPDATE accounts SET identity = ?2 WHERE name = ?1",
             params![name, &identity.as_bytes()[..]],
         )?;
-        for table in ["sessions", "static_keys", "delivery_keys", "mailbox"] {
+        for table in [
+            "sessions",
+            "static_keys",
+            "delivery_keys",
+            "group_delivery_keys",
+            "mailbox",
+        ] {
             self.db
                 .execute(&format!("DELETE FROM {table} WHERE name = ?1"), [name])?;
         }
@@ -255,6 +266,43 @@ impl Store {
     pub fn set_delivery_key_hash(&self, name: &str, hash: &[u8; 32]) -> rusqlite::Result<()> {
         self.db.execute(
             "INSERT OR REPLACE INTO delivery_keys (name, hash) VALUES (?1, ?2)",
+            params![name, &hash[..]],
+        )?;
+        Ok(())
+    }
+
+    /// Whether `hash` is one of the account's group delivery keys (§16.2).
+    pub fn has_group_delivery_key(&self, name: &str, hash: &[u8; 32]) -> rusqlite::Result<bool> {
+        self.db
+            .query_row(
+                "SELECT 1 FROM group_delivery_keys WHERE name = ?1 AND hash = ?2",
+                params![name, &hash[..]],
+                |_| Ok(()),
+            )
+            .optional()
+            .map(|found| found.is_some())
+    }
+
+    pub fn group_delivery_key_count(&self, name: &str) -> rusqlite::Result<u64> {
+        let count: i64 = self.db.query_row(
+            "SELECT count(*) FROM group_delivery_keys WHERE name = ?1",
+            [name],
+            |row| row.get(0),
+        )?;
+        Ok(count.unsigned_abs())
+    }
+
+    pub fn add_group_delivery_key(&self, name: &str, hash: &[u8; 32]) -> rusqlite::Result<()> {
+        self.db.execute(
+            "INSERT OR IGNORE INTO group_delivery_keys (name, hash) VALUES (?1, ?2)",
+            params![name, &hash[..]],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_group_delivery_key(&self, name: &str, hash: &[u8; 32]) -> rusqlite::Result<()> {
+        self.db.execute(
+            "DELETE FROM group_delivery_keys WHERE name = ?1 AND hash = ?2",
             params![name, &hash[..]],
         )?;
         Ok(())

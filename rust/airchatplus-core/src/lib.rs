@@ -3,6 +3,7 @@
 
 pub mod account;
 pub mod device;
+pub mod groups;
 mod keys;
 pub mod mailbox;
 #[cfg(test)]

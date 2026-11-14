@@ -41,6 +41,7 @@ impl Device {
         };
         self.tell(newest, now)?;
         self.forget(newest, now)?;
+        self.forget_group_keys(now)?;
         // Best effort: what is not sent now waits for the next time.
         let _ = self.publish(transport);
         let _ = self.flush(transport);

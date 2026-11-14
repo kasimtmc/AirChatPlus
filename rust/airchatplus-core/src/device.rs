@@ -150,10 +150,84 @@ const MIGRATIONS: &[Migration] = &[
              created_at INTEGER NOT NULL
          );",
     ),
+    // Groups by mail (§16): the epochs held, members' delivery keys, the conversation and who
+    // received our messages, group mail waiting to be sent, parts of updates, and our group
+    // delivery keys at the server.
+    Migration::sql(
+        "CREATE TABLE groups (
+             id INTEGER PRIMARY KEY,
+             group_id BLOB NOT NULL UNIQUE,
+             name TEXT NOT NULL,
+             delivery_key BLOB NOT NULL,
+             gone INTEGER NOT NULL DEFAULT 0,
+             epoch INTEGER NOT NULL DEFAULT 0,
+             created_at INTEGER NOT NULL
+         );
+         CREATE TABLE group_epochs (
+             group_row INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+             epoch INTEGER NOT NULL,
+             epoch_key BLOB NOT NULL,
+             roster BLOB NOT NULL,
+             superseded_at INTEGER,
+             PRIMARY KEY (group_row, epoch)
+         );
+         CREATE TABLE group_member_keys (
+             group_row INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+             identity BLOB NOT NULL,
+             delivery_key BLOB NOT NULL,
+             PRIMARY KEY (group_row, identity)
+         );
+         CREATE TABLE group_messages (
+             id INTEGER PRIMARY KEY,
+             group_row INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+             message_id BLOB NOT NULL,
+             sender TEXT NOT NULL,
+             outgoing INTEGER NOT NULL,
+             kind INTEGER NOT NULL,
+             text TEXT NOT NULL,
+             sent_at INTEGER NOT NULL,
+             stored_at INTEGER NOT NULL,
+             UNIQUE (group_row, message_id)
+         );
+         CREATE TABLE group_receipts (
+             message INTEGER NOT NULL REFERENCES group_messages(id) ON DELETE CASCADE,
+             member TEXT NOT NULL,
+             PRIMARY KEY (message, member)
+         );
+         CREATE TABLE group_outbox (
+             id INTEGER PRIMARY KEY,
+             group_row INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+             epoch INTEGER NOT NULL,
+             member BLOB NOT NULL,
+             record BLOB NOT NULL,
+             created_at INTEGER NOT NULL
+         );
+         CREATE TABLE update_parts (
+             update_id BLOB NOT NULL,
+             idx INTEGER NOT NULL,
+             count INTEGER NOT NULL,
+             data BLOB NOT NULL,
+             received_at INTEGER NOT NULL,
+             PRIMARY KEY (update_id, idx)
+         );
+         CREATE TABLE group_keys (
+             delivery_key BLOB PRIMARY KEY,
+             added INTEGER NOT NULL DEFAULT 0,
+             remove_at INTEGER
+         );",
+    ),
 ];
 
 /// Every table that belongs to the signed-in account; signing out empties them.
 const ACCOUNT_TABLES: &[&str] = &[
+    "group_receipts",
+    "group_messages",
+    "group_outbox",
+    "group_member_keys",
+    "group_epochs",
+    "groups",
+    "group_keys",
+    "update_parts",
     "relays",
     "outbox",
     "messages",
@@ -190,6 +264,10 @@ pub enum DeviceError {
     InvalidMessage,
     #[error("the contact is blocked")]
     Blocked,
+    #[error("only an admin of the group may")]
+    NotAdmin,
+    #[error(transparent)]
+    Group(#[from] airchat_protocol::group::GroupError),
     #[error(transparent)]
     Vault(#[from] VaultError),
     #[error(transparent)]
@@ -386,7 +464,7 @@ impl Device {
             own.session.act(transport, Action::SetDeliveryKey { hash })?;
             self.db.execute("UPDATE account SET delivery_key_published = 1", [])?;
         }
-        Ok(())
+        self.publish_group_keys(transport)
     }
 
     pub(crate) fn own(&self) -> Result<&Own, DeviceError> {

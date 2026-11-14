@@ -9,11 +9,12 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
-use airchat_protocol::crypto::pin::PinParams;
+use airchat_protocol::{crypto::pin::PinParams, group::GroupError};
 use airchat_storage::VaultError;
 use airchatplus_core::{
     account::{self, ClientError, Unreachable},
     device::{self, Device, DeviceError},
+    groups,
     mailbox::{self, Event},
 };
 use zeroize::Zeroizing;
@@ -75,6 +76,10 @@ pub enum CoreError {
     InvalidMessage,
     #[error("the contact is blocked")]
     Blocked,
+    #[error("only an admin of the group may")]
+    NotAdmin,
+    #[error("a group has 2 to 32 members")]
+    GroupSize,
     #[error("not a valid name")]
     InvalidName,
     #[error("not a valid server name")]
@@ -133,6 +138,10 @@ impl From<DeviceError> for CoreError {
             DeviceError::NoSuch => Self::NoSuch,
             DeviceError::InvalidMessage => Self::InvalidMessage,
             DeviceError::Blocked => Self::Blocked,
+            DeviceError::NotAdmin => Self::NotAdmin,
+            DeviceError::Group(GroupError::InvalidMembers) => Self::GroupSize,
+            DeviceError::Group(GroupError::InvalidName) => Self::InvalidName,
+            DeviceError::Group(_) => Self::Protocol,
             DeviceError::Vault(VaultError::WrongCredential) => Self::WrongPin,
             DeviceError::Vault(_) => Self::CorruptRecord,
             DeviceError::Storage(_) => Self::Storage,
@@ -167,6 +176,26 @@ pub enum CoreEvent {
     },
     /// A relay room waits: open the rooms of `relays()`.
     RelayWanted,
+    GroupJoined {
+        group: i64,
+    },
+    /// A group's members or name changed.
+    GroupChanged {
+        group: i64,
+    },
+    /// Removed from a group, or it ended.
+    GroupLeft {
+        group: i64,
+    },
+    GroupMessageReceived {
+        group: i64,
+        message: i64,
+    },
+    /// Another member has one of our group messages.
+    GroupMessageDelivered {
+        group: i64,
+        message: i64,
+    },
     /// Signed in elsewhere or out: sign out here.
     SessionEnded,
 }
@@ -180,6 +209,11 @@ impl From<Event> for CoreEvent {
             Event::MessageDelivered { contact, message } => Self::MessageDelivered { contact, message },
             Event::FileReceived { contact, message } => Self::FileReceived { contact, message },
             Event::RelayWanted => Self::RelayWanted,
+            Event::GroupJoined { group } => Self::GroupJoined { group },
+            Event::GroupChanged { group } => Self::GroupChanged { group },
+            Event::GroupLeft { group } => Self::GroupLeft { group },
+            Event::GroupMessageReceived { group, message } => Self::GroupMessageReceived { group, message },
+            Event::GroupMessageDelivered { group, message } => Self::GroupMessageDelivered { group, message },
             Event::SessionEnded => Self::SessionEnded,
         }
     }
@@ -228,6 +262,36 @@ pub struct FileRecord {
     pub mime: String,
     pub size: u64,
     pub stored: u64,
+}
+
+#[derive(uniffi::Record)]
+pub struct GroupRecord {
+    pub id: i64,
+    pub name: String,
+    pub members: Vec<GroupMemberRecord>,
+    /// Left, removed or ended: only the history stays.
+    pub gone: bool,
+}
+
+#[derive(uniffi::Record)]
+pub struct GroupMemberRecord {
+    pub address: String,
+    pub admin: bool,
+    pub me: bool,
+}
+
+#[derive(uniffi::Record)]
+pub struct GroupMessageRecord {
+    pub id: i64,
+    pub sender: String,
+    pub outgoing: bool,
+    /// The sender left the group; `text` is empty.
+    pub left: bool,
+    pub text: String,
+    pub sent_at: i64,
+    pub stored_at: i64,
+    /// For ours: the members that have it.
+    pub received_by: Vec<String>,
 }
 
 /// A relay room to open or join: connect to the relay endpoint and send `join`.
@@ -445,6 +509,77 @@ impl CoreDevice {
         if let Ok(room) = self::room(&room) {
             self.lock().relay_closed(&room);
         }
+    }
+
+    /// Makes a group of us, its admin, and `contacts`.
+    pub fn create_group(
+        &self,
+        transport: Arc<dyn Transport>,
+        name: String,
+        contacts: Vec<i64>,
+    ) -> Result<i64, CoreError> {
+        Ok(self.lock().create_group(&Carrier(transport), &name, &contacts)?)
+    }
+
+    pub fn add_to_group(&self, transport: Arc<dyn Transport>, group: i64, contact: i64) -> Result<(), CoreError> {
+        Ok(self.lock().add_to_group(&Carrier(transport), group, contact)?)
+    }
+
+    pub fn remove_from_group(
+        &self,
+        transport: Arc<dyn Transport>,
+        group: i64,
+        address: String,
+    ) -> Result<(), CoreError> {
+        Ok(self.lock().remove_from_group(&Carrier(transport), group, &address)?)
+    }
+
+    pub fn leave_group(&self, transport: Arc<dyn Transport>, group: i64) -> Result<(), CoreError> {
+        Ok(self.lock().leave_group(&Carrier(transport), group)?)
+    }
+
+    pub fn send_group_text(&self, transport: Arc<dyn Transport>, group: i64, text: String) -> Result<i64, CoreError> {
+        Ok(self.lock().send_group_text(&Carrier(transport), group, &text)?)
+    }
+
+    pub fn groups(&self) -> Result<Vec<GroupRecord>, CoreError> {
+        Ok(self
+            .lock()
+            .groups()?
+            .into_iter()
+            .map(|g: groups::Group| GroupRecord {
+                id: g.id,
+                name: g.name,
+                members: g
+                    .members
+                    .into_iter()
+                    .map(|m| GroupMemberRecord {
+                        address: m.address,
+                        admin: m.admin,
+                        me: m.me,
+                    })
+                    .collect(),
+                gone: g.gone,
+            })
+            .collect())
+    }
+
+    pub fn group_messages(&self, group: i64) -> Result<Vec<GroupMessageRecord>, CoreError> {
+        Ok(self
+            .lock()
+            .group_messages(group)?
+            .into_iter()
+            .map(|m| GroupMessageRecord {
+                id: m.id,
+                sender: m.sender,
+                outgoing: m.outgoing,
+                left: m.left,
+                text: m.text,
+                sent_at: m.sent_at,
+                stored_at: m.stored_at,
+                received_by: m.received_by,
+            })
+            .collect())
     }
 
     pub fn contacts(&self) -> Result<Vec<ContactRecord>, CoreError> {

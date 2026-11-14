@@ -21,6 +21,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -48,6 +49,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.plyg.airchatplus.Phase
 import com.plyg.airchatplus.R
 import com.plyg.airchatplus.core.ContactRecord
+import com.plyg.airchatplus.core.GroupRecord
 import com.plyg.airchatplus.core.minPasswordChars
 import com.plyg.airchatplus.core.minPinLength
 
@@ -59,6 +61,7 @@ fun AppScreen(model: AppViewModel = viewModel()) {
         core.phase == Phase.NoPin || core.phase == Phase.Locked -> Page { PinScreen(core.phase == Phase.NoPin, ui, model) }
         core.phase == Phase.SignedOut -> Page { AccountScreen(ui, model) }
         ui.chat != null -> core.contacts.firstOrNull { it.id == ui.chat }?.let { ChatScreen(it, ui, model) }
+        ui.group != null -> core.groups.firstOrNull { it.id == ui.group }?.let { GroupScreen(it, core.contacts, ui, model) }
         else -> Page { HomeScreen(core, ui, model) }
     }
 }
@@ -210,6 +213,163 @@ private fun HomeScreen(core: com.plyg.airchatplus.CoreState, ui: UiState, model:
                 .clickable { model.openChat(contact.id) }
                 .padding(vertical = 12.dp),
         )
+    }
+    HorizontalDivider()
+    Text(stringResource(R.string.groups), style = MaterialTheme.typography.titleMedium)
+    if (core.groups.isEmpty()) Text(stringResource(R.string.no_groups), style = MaterialTheme.typography.bodySmall)
+    core.groups.forEach { group ->
+        Text(
+            if (group.gone) stringResource(R.string.group_gone, group.name) else group.name,
+            style = MaterialTheme.typography.bodyLarge,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { model.openGroup(group.id) }
+                .padding(vertical = 12.dp),
+        )
+    }
+    NewGroup(core.contacts.filter { !it.blocked }, ui, model)
+}
+
+@Composable
+private fun NewGroup(contacts: List<ContactRecord>, ui: UiState, model: AppViewModel) {
+    var name by rememberSaveable { mutableStateOf("") }
+    var chosen by rememberSaveable { mutableStateOf(listOf<Long>()) }
+    if (contacts.isEmpty()) return
+    Text(stringResource(R.string.new_group), style = MaterialTheme.typography.titleSmall)
+    OutlinedTextField(
+        value = name,
+        onValueChange = { name = it.take(64) },
+        label = { Text(stringResource(R.string.group_name)) },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth(),
+    )
+    contacts.forEach { contact ->
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(
+                checked = contact.id in chosen,
+                onCheckedChange = { on -> chosen = if (on) chosen + contact.id else chosen - contact.id },
+            )
+            Text(contact.address)
+        }
+    }
+    Button(
+        onClick = {
+            model.createGroup(name, chosen)
+            name = ""
+            chosen = emptyList()
+        },
+        enabled = !ui.busy && name.isNotBlank() && chosen.isNotEmpty(),
+    ) { Text(stringResource(R.string.create_group)) }
+}
+
+@Composable
+private fun GroupScreen(group: GroupRecord, contacts: List<ContactRecord>, ui: UiState, model: AppViewModel) {
+    BackHandler(onBack = model::closeGroup)
+    var text by remember { mutableStateOf("") }
+    var showMembers by rememberSaveable { mutableStateOf(false) }
+    val list = rememberLazyListState()
+    val admin = group.members.any { it.me && it.admin }
+    LaunchedEffect(ui.groupMessages.size) {
+        if (ui.groupMessages.isNotEmpty()) list.animateScrollToItem(ui.groupMessages.size - 1)
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .safeDrawingPadding()
+            .imePadding()
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = model::closeGroup) { Text(stringResource(R.string.back)) }
+            Text(group.name, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+            if (!group.gone) {
+                TextButton(onClick = { showMembers = !showMembers }) { Text(stringResource(R.string.members)) }
+                TextButton(onClick = model::leaveGroup, enabled = !ui.busy) { Text(stringResource(R.string.leave)) }
+            }
+        }
+        if (group.gone) Text(stringResource(R.string.group_ended), style = MaterialTheme.typography.bodySmall)
+        if (showMembers && !group.gone) {
+            group.members.forEach { member ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    val label = when {
+                        member.me -> stringResource(R.string.you_label, member.address)
+                        member.admin -> stringResource(R.string.admin_label, member.address)
+                        else -> member.address
+                    }
+                    Text(label, modifier = Modifier.weight(1f))
+                    if (admin && !member.me) {
+                        TextButton(onClick = { model.removeFromGroup(member.address) }, enabled = !ui.busy) {
+                            Text(stringResource(R.string.remove))
+                        }
+                    }
+                }
+            }
+            if (admin) {
+                contacts
+                    .filter { contact -> !contact.blocked && group.members.none { it.address == contact.address } }
+                    .forEach { contact ->
+                        TextButton(onClick = { model.addToGroup(contact.id) }, enabled = !ui.busy) {
+                            Text(stringResource(R.string.add_to_group, contact.address))
+                        }
+                    }
+            }
+            HorizontalDivider()
+        }
+        LazyColumn(state = list, modifier = Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            items(ui.groupMessages, key = { it.id }) { message ->
+                if (message.left) {
+                    Text(
+                        stringResource(R.string.member_left, message.sender),
+                        style = MaterialTheme.typography.labelSmall,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    return@items
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = if (message.outgoing) Arrangement.End else Arrangement.Start,
+                ) {
+                    Surface(
+                        shape = MaterialTheme.shapes.medium,
+                        color = if (message.outgoing) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                    ) {
+                        Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                            if (!message.outgoing) Text(message.sender, style = MaterialTheme.typography.labelSmall)
+                            Text(message.text)
+                            if (message.outgoing) {
+                                Text(
+                                    if (message.receivedBy.isEmpty()) {
+                                        stringResource(R.string.sending)
+                                    } else {
+                                        stringResource(R.string.received_by, message.receivedBy.joinToString(", "))
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Status(ui)
+        if (!group.gone) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it },
+                    placeholder = { Text(stringResource(R.string.message)) },
+                    modifier = Modifier.weight(1f),
+                )
+                Button(
+                    onClick = {
+                        model.sendToGroup(text)
+                        text = ""
+                    },
+                    enabled = !ui.busy && text.isNotBlank(),
+                ) { Text(stringResource(R.string.send)) }
+            }
+        }
     }
 }
 

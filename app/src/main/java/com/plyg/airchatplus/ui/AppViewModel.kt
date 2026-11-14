@@ -10,6 +10,7 @@ import com.plyg.airchatplus.AirChatPlusApp
 import com.plyg.airchatplus.CoreState
 import com.plyg.airchatplus.R
 import com.plyg.airchatplus.core.CoreException
+import com.plyg.airchatplus.core.GroupMessageRecord
 import com.plyg.airchatplus.core.MessageRecord
 import com.plyg.airchatplus.core.minPasswordChars
 import com.plyg.airchatplus.core.minPinLength
@@ -33,6 +34,9 @@ data class UiState(
     /** The contact whose conversation is open, and its messages. */
     val chat: Long? = null,
     val messages: List<MessageRecord> = emptyList(),
+    /** The group whose conversation is open, and its messages. */
+    val group: Long? = null,
+    val groupMessages: List<GroupMessageRecord> = emptyList(),
 )
 
 class AppViewModel(application: Application) : AndroidViewModel(application) {
@@ -43,7 +47,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
-            core.states.collect { reloadChat() }
+            core.states.collect {
+                reloadChat()
+                reloadGroup()
+            }
         }
     }
 
@@ -151,6 +158,56 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun createGroup(name: String, contacts: List<Long>) = act {
+        core.device?.createGroup(core.transport, name.trim(), contacts)
+        core.refresh()
+    }
+
+    fun openGroup(group: Long) {
+        ui.update { it.copy(group = group, groupMessages = emptyList(), error = null) }
+        viewModelScope.launch(Dispatchers.IO) { reloadGroup() }
+    }
+
+    fun closeGroup() = ui.update { it.copy(group = null, groupMessages = emptyList(), error = null) }
+
+    fun sendToGroup(text: String) {
+        val group = ui.value.group ?: return
+        act {
+            core.device?.sendGroupText(core.transport, group, text)
+            reloadGroup()
+        }
+    }
+
+    fun addToGroup(contact: Long) {
+        val group = ui.value.group ?: return
+        act {
+            core.device?.addToGroup(core.transport, group, contact)
+            core.refresh()
+        }
+    }
+
+    fun removeFromGroup(address: String) {
+        val group = ui.value.group ?: return
+        act {
+            core.device?.removeFromGroup(core.transport, group, address)
+            core.refresh()
+        }
+    }
+
+    fun leaveGroup() {
+        val group = ui.value.group ?: return
+        act {
+            core.device?.leaveGroup(core.transport, group)
+            core.refresh()
+        }
+    }
+
+    private fun reloadGroup() {
+        val group = ui.value.group ?: return
+        val messages = runCatching { core.groupMessages(group) }.getOrDefault(emptyList())
+        ui.update { if (it.group == group) it.copy(groupMessages = messages) else it }
+    }
+
     private fun reloadChat() {
         val contact = ui.value.chat ?: return
         val messages = runCatching { core.messages(contact) }.getOrDefault(emptyList())
@@ -191,6 +248,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         is CoreException.NoSuch -> Message(R.string.error_no_such)
         is CoreException.InvalidMessage -> Message(R.string.error_invalid_message)
         is CoreException.Blocked -> Message(R.string.error_blocked)
+        is CoreException.NotAdmin -> Message(R.string.error_not_admin)
+        is CoreException.GroupSize -> Message(R.string.error_group_size)
         else -> Message(R.string.error_other)
     }
 }

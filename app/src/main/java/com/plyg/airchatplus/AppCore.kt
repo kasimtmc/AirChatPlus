@@ -6,6 +6,8 @@ import com.plyg.airchatplus.account.PinStore
 import com.plyg.airchatplus.core.ContactRecord
 import com.plyg.airchatplus.core.CoreDevice
 import com.plyg.airchatplus.core.CoreEvent
+import com.plyg.airchatplus.core.GroupMessageRecord
+import com.plyg.airchatplus.core.GroupRecord
 import com.plyg.airchatplus.core.MessageRecord
 import com.plyg.airchatplus.core.RequestRecord
 import com.plyg.airchatplus.core.createDevice
@@ -31,6 +33,7 @@ data class CoreState(
     val address: String? = null,
     val contacts: List<ContactRecord> = emptyList(),
     val requests: List<RequestRecord> = emptyList(),
+    val groups: List<GroupRecord> = emptyList(),
     /** Changes whenever messages may have changed, so open conversations reload. */
     val messagesVersion: Long = 0,
     val connected: Boolean = false,
@@ -111,6 +114,7 @@ class AppCore(private val context: Context) {
                 address = address,
                 contacts = if (address == null) emptyList() else device.contacts(),
                 requests = if (address == null) emptyList() else device.requests(),
+                groups = if (address == null) emptyList() else device.groups(),
                 messagesVersion = it.messagesVersion + 1,
             )
         }
@@ -126,6 +130,8 @@ class AppCore(private val context: Context) {
 
     fun messages(contact: Long): List<MessageRecord> = device?.messages(contact) ?: emptyList()
 
+    fun groupMessages(group: Long): List<GroupMessageRecord> = device?.groupMessages(group) ?: emptyList()
+
     internal fun onConnected(connected: Boolean) {
         state.update { it.copy(connected = connected) }
         if (connected) relays.sync()
@@ -139,7 +145,11 @@ class AppCore(private val context: Context) {
         }
         if (list.isNotEmpty()) refresh()
         if (list.any { it is CoreEvent.RelayWanted }) relays.sync()
-        if (!visible && list.any { it is CoreEvent.MessageReceived || it is CoreEvent.RequestReceived }) {
+        val noticed = list.any {
+            it is CoreEvent.MessageReceived || it is CoreEvent.RequestReceived ||
+                it is CoreEvent.GroupMessageReceived || it is CoreEvent.GroupJoined
+        }
+        if (!visible && noticed) {
             MailboxService.channels(context)
             val notification = MailboxService.notification(
                 context,

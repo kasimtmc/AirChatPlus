@@ -12,7 +12,7 @@ crate-type = ["cdylib", "lib"]
 [dependencies]
 airchat-protocol.workspace = true
 airchatplus-core.workspace = true
-airchat-storage = { git = "https://github.com/kasimtmc/airchat-storage", tag = "v0.1.1" }
+airchat-storage = { git = "https://github.com/kasimtmc/airchat-storage", tag = "v0.1.2" }
 thiserror.workspace = true
 uniffi.workspace = true
 zeroize.workspace = true

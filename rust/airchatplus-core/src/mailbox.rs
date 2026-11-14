@@ -24,6 +24,7 @@ use zeroize::Zeroizing;
 use crate::{
     account::{ClientError, Transport, exchange},
     device::{Device, DeviceError, now_ms},
+    groups::{GroupMessageRow, GroupRow},
 };
 
 pub type ContactId = i64;
@@ -65,6 +66,27 @@ pub enum Event {
     },
     /// A relay room waits: the platform should open the rooms of [`Device::relays`].
     RelayWanted,
+    /// We were added to a group.
+    GroupJoined {
+        group: GroupRow,
+    },
+    /// A group's members or name changed.
+    GroupChanged {
+        group: GroupRow,
+    },
+    /// We were removed from a group, or it ended.
+    GroupLeft {
+        group: GroupRow,
+    },
+    GroupMessageReceived {
+        group: GroupRow,
+        message: GroupMessageRow,
+    },
+    /// Another member received one of our group messages.
+    GroupMessageDelivered {
+        group: GroupRow,
+        message: GroupMessageRow,
+    },
     /// The session ended (signed in elsewhere, or out): the device should sign out.
     SessionEnded,
 }
@@ -215,6 +237,8 @@ impl Device {
             ServerFrame::Mail { id, mail } => {
                 outcome.events = self.take_mail(&mail)?;
                 outcome.reply = Some(DeviceFrame::Taken { id }.encode());
+                // A group joined or changed may have made a delivery key the server must know.
+                let _ = self.publish(transport);
                 let _ = self.flush(transport);
             }
         }
@@ -346,7 +370,7 @@ impl Device {
                 _ => self.seal_and_deposit(transport, &row, STATIC_KEY, None, &payload)?,
             }
         }
-        Ok(())
+        self.flush_groups(transport)
     }
 
     /// Blocks a contact (C-4): a new delivery key, set at the server at once and mailed to every
@@ -559,7 +583,7 @@ impl Device {
             };
             return self.take_payload(&row, &payload);
         }
-        Ok(Vec::new())
+        Ok(self.take_group_mail(bytes)?.unwrap_or_default())
     }
 
     /// Opens mail from a contact with the prekey it names, which then goes, or a static key.
@@ -701,6 +725,12 @@ impl Device {
                     params![row.id, &key[..]],
                 )?;
             }
+            ChatMessage::UpdatePart {
+                update_id,
+                index,
+                count,
+                data,
+            } => events = self.take_update_part(update_id, index, count, &data)?,
             ChatMessage::StaticKeyTaken(version) => {
                 self.db.execute(
                     "UPDATE contacts SET our_static_taken = max(our_static_taken, ?2) WHERE id = ?1",
@@ -1016,7 +1046,7 @@ fn parse_address(typed: &str, own_server: &str) -> Result<(String, String), Devi
 }
 
 /// An account's keys, from its server, checked (§14.1).
-fn lookup(transport: &dyn Transport, server: &str, name: &str) -> Result<Peer, DeviceError> {
+pub(crate) fn lookup(transport: &dyn Transport, server: &str, name: &str) -> Result<Peer, DeviceError> {
     match exchange(transport, &Request::Lookup { name: name.into() }) {
         Ok(Answer::Keys { identity, static_key }) if static_key.vouched_by(&identity) => Ok(Peer {
             server: server.into(),
@@ -1029,7 +1059,7 @@ fn lookup(transport: &dyn Transport, server: &str, name: &str) -> Result<Peer, D
     }
 }
 
-fn deposit(
+pub(crate) fn deposit(
     transport: &dyn Transport,
     name: &str,
     delivery_key: &SecretBytes<32>,
@@ -1059,7 +1089,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::testing::{Down, PASSWORD, SERVER, Server, TEST_PIN_PARAMS, TODAY};
 
-    fn device(server: &Server, name: &str) -> (tempfile::TempDir, Device) {
+    pub(crate) fn device(server: &Server, name: &str) -> (tempfile::TempDir, Device) {
         let dir = tempfile::tempdir().unwrap();
         let (mut device, _) = Device::create(dir.path(), b"123456", TEST_PIN_PARAMS).unwrap();
         device.register(server, SERVER, name, PASSWORD).unwrap();
@@ -1252,7 +1282,7 @@ pub(crate) mod tests {
     }
 
     /// `a` asks `b`, `b` accepts, and both settle: their ids for each other.
-    fn befriend(server: &Server, a: &mut Device, b: &mut Device) -> (ContactId, ContactId) {
+    pub(crate) fn befriend(server: &Server, a: &mut Device, b: &mut Device) -> (ContactId, ContactId) {
         let b_name = b.address().unwrap().split('@').next().unwrap().to_owned();
         a.add_contact(server, &b_name).unwrap();
         let events = connect(server, b);

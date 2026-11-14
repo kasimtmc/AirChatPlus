@@ -46,6 +46,7 @@ AirChatPlus/
 | sessions | hash of the session token, the device key it is bound to, last used day | staying signed in |
 | static_keys | the account's newest static key, signed by its identity key | lookups, contact requests (protocol §14.1) |
 | delivery_keys | the hash of the account's current delivery key (C-5) | refusing strangers' mail (§14.4) |
+| group_delivery_keys | hashes of up to 64 more delivery keys, one per group the account is in | refusing mail from outside a group (§16.2) |
 | mailbox | recipient, mail or contact request (padded ciphertext), arrived day | waiting until taken, ≤ 30 days (§14.5) |
 | log | the transparency log's entries and signed heads | key transparency (F-4) |
 | limits | counters per account and per source, in memory, short-lived | rate limits |
@@ -103,9 +104,13 @@ is separate.
 
 ### 4.4 Groups (M-6)
 
-AirChat's groups (§9): epoch keys, admins, rosters. A group message is sealed once under the epoch
-key and deposited once per member (to each member's server, each with that member's delivery
-proof). Group updates likewise. Fan-out by the sender keeps servers ignorant of groups.
+AirChat's groups (§9): epoch keys, admins, rosters, carried as mail (protocol §16). A group message
+is sealed once under the epoch key, then wrapped for each member as *group mail* (a fresh tag, the
+same sizes as contact mail) and deposited at the member's server with the member's delivery key for
+that group. Updates go the same way to the members of the previous epoch, and in contact mail to a
+member being added. Members answer with a signed *received*, so a sender sees who has its message.
+Fan-out by the sender keeps servers ignorant of groups: a server sees that an account has several
+delivery keys and which one a deposit shows, never which group or who sent it.
 
 ### 4.5 Calls (M-7)
 
@@ -155,8 +160,20 @@ storage layer is shared with AirChat as `airchat-storage`; the server keeps stat
 key hashes and waiting mail, and serves the mailbox WebSocket; the client keeps everything in
 SQLCipher behind the app PIN, adds contacts by request, and exchanges texts sealed to one-time
 prekeys; the Android app (PIN lock, contacts, requests, chat, a foreground service for the
-connection) talks to a contact end to end. Still to do: static key renewal, blocking, and the
-remaining stage-2 gate items (long fuzzing of the new parsers).
+connection) talks to a contact end to end. Static keys are renewed weekly, blocking renews the
+delivery key, and the new parsers were fuzzed for 10 minutes each without a crash. Stage 2 is done.
+
+Stage 3, in progress:
+
+- **Relay (protocol §15):** rooms in the server's memory, met with a token from an invite in mail.
+- **Files (v0.4.0):** the offer goes in mail; the content goes live over a relay through a contact
+  link within three hours, then shows as not sent.
+- **Groups (v0.5.1, §16):** creating a group, adding and removing members, leaving (the last admin
+  hands the group on), texts and signed receipts. Each group has its own delivery key, renewed when
+  someone is removed.
+
+Verified in tests and on the emulator against the dev server and host peers. Not yet in groups:
+files, deleting a group, more than one admin, members on other servers. Calls come next.
 
 ## 6. Open questions (decided in the stage named)
 
