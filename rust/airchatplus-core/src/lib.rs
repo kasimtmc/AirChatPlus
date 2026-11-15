@@ -2,6 +2,7 @@
 //! carries requests to the server ([`account::Transport`]) and frames over its mailbox connection.
 
 pub mod account;
+pub mod call_log;
 pub mod calls;
 pub mod device;
 pub mod files;

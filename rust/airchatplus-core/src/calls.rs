@@ -28,6 +28,10 @@ use crate::{
 
 /// A callee's room that gives no offer within this long is a missed call (§17.1).
 const MISSED_MS: i64 = 60_000;
+/// A call whose room connection dropped joins the room again for this long, then ends as lost.
+pub(crate) const RECONNECT_MS: i64 = 60_000;
+/// The media logic ends a call this long after it is told the link is gone.
+const MEDIA_GRACE_MS: i64 = airchat_media::LINK_GRACE_SECS as i64 * 1000;
 
 /// What a call wants done now: frames to send in rooms, rooms to leave, and events.
 #[derive(Debug, Default)]
@@ -47,6 +51,9 @@ pub(crate) struct CallRoom {
     link: Link,
     /// The call's records for the contact until the link is up.
     pending: Vec<ChatMessage>,
+    /// When the room's connection dropped mid-call: until the link is up again, both join the
+    /// room again; audio and video are dropped meanwhile.
+    lost_at: Option<i64>,
 }
 
 /// A link's next state, and the record a frame carried once it is open.
@@ -88,8 +95,10 @@ impl Device {
                 created_at: now_ms(),
                 link: Link::Idle,
                 pending: Vec::new(),
+                lost_at: None,
             },
         );
+        self.log_call(&id, Some(contact), None, true, video);
         // Nothing to send yet: the offer waits for the link.
         let step = self.apply(effects);
         self.call_events.extend(step.events);
@@ -103,6 +112,7 @@ impl Device {
             return Ok(step);
         }
         let effects = self.media.answer_call(id).map_err(media_error)?;
+        self.log_call_answered(&id);
         Ok(self.apply(effects))
     }
 
@@ -172,19 +182,42 @@ impl Device {
     }
 
     pub(crate) fn call_tick_at(&mut self, now: i64) -> CallStep {
-        let effects = self.media.tick(u64::try_from(now / 1000).unwrap_or(0));
+        // Back too late: the media logic is told the link is gone, and ends the call as lost once
+        // its grace is over, at the end of ours.
+        let gone: Vec<ContactId> = self
+            .calls
+            .values()
+            .filter(|call| call.lost_at.is_some_and(|at| now - at >= RECONNECT_MS - MEDIA_GRACE_MS))
+            .map(|call| call.contact)
+            .collect();
+        let mut effects = Effects::default();
+        for contact in gone {
+            let more = self.media.unlinked(contact);
+            effects.send.extend(more.send);
+            effects.actions.extend(more.actions);
+        }
         let mut step = self.apply(effects);
+        step.events.extend(self.group_call_reconnect_tick(now));
+        let effects = self.media.tick(u64::try_from(now / 1000).unwrap_or(0));
+        let more = self.apply(effects);
+        step.send.extend(more.send);
+        step.close.extend(more.close);
+        step.events.extend(more.events);
         let missed: Vec<RoomId> = self
             .calls
             .iter()
             .filter(|(_, call)| {
-                !call.opener && !matches!(call.link, Link::Open(_)) && now - call.created_at > MISSED_MS
+                !call.opener
+                    && call.lost_at.is_none()
+                    && !matches!(call.link, Link::Open(_))
+                    && now - call.created_at > MISSED_MS
             })
             .map(|(room, _)| *room)
             .collect();
         for room in missed {
             if let Some(call) = self.calls.remove(&room) {
                 step.close.push(room);
+                self.log_missed_call(&call.id, call.contact);
                 step.events.push(Event::CallMissed { contact: call.contact });
             }
         }
@@ -216,6 +249,7 @@ impl Device {
                 created_at: now_ms(),
                 link: Link::Idle,
                 pending: Vec::new(),
+                lost_at: None,
             },
         );
         vec![Event::RelayWanted]
@@ -288,6 +322,7 @@ impl Device {
         };
         call.link = link;
         if now_open {
+            call.lost_at = None;
             // The call goes on over the link, and what waited for it goes first.
             let pending = std::mem::take(&mut call.pending);
             if let Link::Open(session) = &mut call.link {
@@ -321,20 +356,27 @@ impl Device {
         Ok(step)
     }
 
-    /// The call's relay connection ended: the call waits a while, then ends as lost (§17.1).
+    /// The call's relay connection ended: mid-call, both join the room again for a minute, and the
+    /// link starts anew (§17.1); else the call never got going.
     pub(crate) fn call_closed(&mut self, room: &RoomId) {
         if self.is_group_call_room(room) {
             return self.group_call_closed();
         }
+        let Some(call) = self.calls.get_mut(room) else {
+            return;
+        };
+        if matches!(call.link, Link::Open(_)) || call.lost_at.is_some() {
+            call.lost_at.get_or_insert(now_ms());
+            call.link = Link::Idle;
+            call.pending.clear();
+            self.call_events.push(Event::RelayWanted);
+            return;
+        }
         let Some(call) = self.calls.remove(room) else {
             return;
         };
-        if matches!(call.link, Link::Open(_)) {
-            let effects = self.media.unlinked(call.contact);
-            let step = self.apply(effects);
-            self.call_frames.extend(step.send);
-            self.call_events.extend(step.events);
-        } else if !call.opener {
+        if !call.opener {
+            self.log_missed_call(&call.id, call.contact);
             self.call_events.push(Event::CallMissed { contact: call.contact });
         }
     }
@@ -387,10 +429,30 @@ impl Device {
                         step.send.push((*room, frame));
                     }
                 }
+                // Reconnecting: what is said meanwhile is not heard later.
+                _ if call.lost_at.is_some()
+                    && matches!(message, ChatMessage::Audio { .. } | ChatMessage::Video { .. }) => {}
                 _ => call.pending.push(message),
             }
         }
         for action in effects.actions {
+            match &action {
+                MediaEvent::CallRinging { id, contact, video } => {
+                    self.log_call(id, Some(*contact), None, false, *video)
+                }
+                MediaEvent::CallAccepted { id } => self.log_call_answered(id),
+                MediaEvent::CallEnded { id, reason } => self.log_call_ended(id, *reason),
+                MediaEvent::GroupCallRinging { id, group, .. } => {
+                    self.log_call(id, None, Some(*group), false, self.group_call_video);
+                }
+                // Our group call, or one answered here, is on once someone else is in it.
+                MediaEvent::GroupCallChanged { id, participants }
+                    if !participants.is_empty() && self.group_call.as_ref().is_some_and(|c| c.wants_join) =>
+                {
+                    self.log_call_answered(id);
+                }
+                _ => {}
+            }
             // A group call that ended: its room goes.
             if let MediaEvent::CallEnded { id, .. } = &action
                 && self.group_call.as_ref().is_some_and(|c| c.stream == *id)
@@ -479,6 +541,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        call_log::CallKind,
         mailbox::tests::{connect, pair},
         testing::Server,
     };
@@ -596,9 +659,75 @@ mod tests {
             id,
             reason: EndReason::HungUp
         }));
+        // Both log it: Ayla's call out, Berk's call in, each with how long it went on.
+        let (out, taken) = (&ayla.call_log().unwrap()[0], &berk.call_log().unwrap()[0]);
+        assert_eq!(
+            (out.kind, out.contact, out.video),
+            (CallKind::Outgoing, Some(to_berk), false)
+        );
+        assert_eq!((taken.kind, taken.contact), (CallKind::Incoming, Some(to_ayla)));
+        assert!(out.duration_ms >= 0 && taken.duration_ms >= 0);
         // Both rooms are gone, and a new call can start.
         assert!(ayla.relays().unwrap().is_empty() && berk.relays().unwrap().is_empty());
         assert!(ayla.start_call(&server, to_berk, true).is_ok());
+    }
+
+    /// Ayla calls Berk, who answers: the call is on, over `room`.
+    fn talking(server: &Server) -> (Device, Device, StreamId, Room) {
+        let ((_a, mut ayla), (_b, mut berk), to_berk, _) = pair(server);
+        let id = ayla.start_call(server, to_berk, false).unwrap();
+        connect(server, &mut berk);
+        let mut room = Room::open(&mut ayla, &mut berk);
+        let step = berk.answer_call(id).unwrap();
+        room.sent_by_b(step, &mut ayla, &mut berk);
+        (ayla, berk, id, room)
+    }
+
+    #[test]
+    fn a_call_whose_room_drops_joins_it_again_and_goes_on() {
+        let server = Server::new();
+        let (mut ayla, mut berk, id, room) = talking(&server);
+        // The connection drops on both sides: each joins the same room again.
+        ayla.relay_closed(&room.id);
+        berk.relay_closed(&room.id);
+        let now = now_ms();
+        assert!(ayla.call_tick_at(now).events.contains(&Event::RelayWanted));
+        assert!(berk.call_tick_at(now).events.contains(&Event::RelayWanted));
+        // Said meanwhile: not heard later.
+        assert!(ayla.call_audio(id, &[1; 80]).send.is_empty());
+        let mut room = Room::open(&mut ayla, &mut berk);
+        let step = ayla.call_audio(id, &[0x5a; 80]);
+        room.sent_by_a(step, &mut ayla, &mut berk);
+        let heard: Vec<Vec<u8>> = room
+            .events_b
+            .iter()
+            .filter_map(|e| match e {
+                Event::Call(MediaEvent::Audio { packet, .. }) => Some(packet.to_vec()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(heard, [vec![0x5a; 80]]);
+        // Long after: the call is still on.
+        assert!(calls(&ayla.call_tick_at(now + 90_000).events).is_empty());
+    }
+
+    #[test]
+    fn a_call_away_from_its_room_a_minute_ends_as_lost() {
+        let server = Server::new();
+        let (mut ayla, _berk, id, room) = talking(&server);
+        ayla.relay_closed(&room.id);
+        let now = now_ms();
+        assert!(calls(&ayla.call_tick_at(now + 41_000).events).is_empty());
+        assert_eq!(ayla.relays().unwrap().len(), 1, "still trying");
+        let step = ayla.call_tick_at(now + 61_000);
+        assert_eq!(
+            calls(&step.events),
+            [MediaEvent::CallEnded {
+                id,
+                reason: EndReason::Lost
+            }]
+        );
+        assert!(ayla.relays().unwrap().is_empty());
     }
 
     #[test]
@@ -623,5 +752,8 @@ mod tests {
         let step = berk.call_tick_at(now_ms() + 61_000);
         assert_eq!(step.events, [Event::CallMissed { contact: to_ayla }]);
         assert!(berk.relays().unwrap().is_empty());
+        let (out, missed) = (&ayla.call_log().unwrap()[0], &berk.call_log().unwrap()[0]);
+        assert_eq!((out.kind, out.duration_ms), (CallKind::Outgoing, 0));
+        assert_eq!((missed.kind, missed.contact), (CallKind::Missed, Some(to_ayla)));
     }
 }

@@ -165,3 +165,29 @@ async fn a_room_nobody_else_joined_is_gone_when_its_opener_leaves() {
     assert_eq!(answer(&mut x).await, JoinAnswer::Ready);
     assert_eq!(answer(&mut y).await, JoinAnswer::Ready);
 }
+
+#[tokio::test]
+async fn a_member_gone_silent_is_dropped_and_the_room_can_be_joined_again() {
+    let address = start().await;
+    let invite = Invite::new(2, Purpose::Call, [9; 16]).unwrap();
+    let mut a = join(address, &invite).await;
+    let mut b = join(address, &invite).await;
+    assert_eq!(answer(&mut a).await, JoinAnswer::Ready);
+    assert_eq!(answer(&mut b).await, JoinAnswer::Ready);
+    // A's network goes: it reads nothing and answers no ping. B is told within about 15 s.
+    let gone = tokio::time::timeout(Duration::from_secs(25), async {
+        loop {
+            match b.next().await {
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                _ => return,
+            }
+        }
+    });
+    gone.await.expect("the room closes");
+    drop(a);
+    // Both come back to the same room with its token, and it is ready again.
+    let mut a = join(address, &invite).await;
+    let mut b = join(address, &invite).await;
+    assert_eq!(answer(&mut a).await, JoinAnswer::Ready);
+    assert_eq!(answer(&mut b).await, JoinAnswer::Ready);
+}

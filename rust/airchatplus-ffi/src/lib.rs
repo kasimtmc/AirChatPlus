@@ -18,6 +18,7 @@ use airchat_protocol::{
 use airchat_storage::VaultError;
 use airchatplus_core::{
     account::{self, ClientError, Unreachable},
+    call_log,
     device::{self, Device, DeviceError},
     groups,
     mailbox::{self, Event},
@@ -498,6 +499,26 @@ pub struct FrameResult {
     pub reply: Option<Vec<u8>>,
     pub events: Vec<CoreEvent>,
     pub close: bool,
+}
+
+#[derive(uniffi::Enum, Clone, Copy)]
+pub enum CallKind {
+    Outgoing,
+    Incoming,
+    Missed,
+}
+
+/// A call in the log: with a contact, or a group.
+#[derive(uniffi::Record)]
+pub struct CallLogRecord {
+    pub id: i64,
+    pub contact: Option<i64>,
+    pub group: Option<i64>,
+    pub kind: CallKind,
+    pub video: bool,
+    pub started_at: i64,
+    /// From the answer to the end; 0 if nobody answered.
+    pub duration_ms: i64,
 }
 
 #[derive(uniffi::Record)]
@@ -984,6 +1005,28 @@ impl CoreDevice {
                     stored: f.stored,
                 }),
                 failed: m.failed,
+            })
+            .collect())
+    }
+
+    /// The call log, newest first.
+    pub fn call_log(&self) -> Result<Vec<CallLogRecord>, CoreError> {
+        Ok(self
+            .lock()
+            .call_log()?
+            .into_iter()
+            .map(|c| CallLogRecord {
+                id: c.id,
+                contact: c.contact,
+                group: c.group,
+                kind: match c.kind {
+                    call_log::CallKind::Outgoing => CallKind::Outgoing,
+                    call_log::CallKind::Incoming => CallKind::Incoming,
+                    call_log::CallKind::Missed => CallKind::Missed,
+                },
+                video: c.video,
+                started_at: c.started_at,
+                duration_ms: c.duration_ms,
             })
             .collect())
     }

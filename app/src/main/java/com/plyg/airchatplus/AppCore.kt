@@ -1,9 +1,12 @@
 package com.plyg.airchatplus
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
 import com.plyg.airchatplus.account.HttpTransport
 import com.plyg.airchatplus.account.PinStore
 import com.plyg.airchatplus.call.Calls
+import com.plyg.airchatplus.core.CallLogRecord
 import com.plyg.airchatplus.core.ContactRecord
 import com.plyg.airchatplus.core.CoreDevice
 import com.plyg.airchatplus.core.CoreEvent
@@ -36,6 +39,8 @@ data class CoreState(
     val contacts: List<ContactRecord> = emptyList(),
     val requests: List<RequestRecord> = emptyList(),
     val groups: List<GroupRecord> = emptyList(),
+    /** The call log, newest first. */
+    val callLog: List<CallLogRecord> = emptyList(),
     /** Changes whenever messages may have changed, so open conversations reload. */
     val messagesVersion: Long = 0,
     val connected: Boolean = false,
@@ -57,6 +62,20 @@ class AppCore(private val context: Context) {
      */
     val sealing = Any()
     val calls = Calls(context, this, relays)
+
+    init {
+        // The network back (a call dropped, or the mailbox waits to reconnect): at once, not after
+        // the pause.
+        context.getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(
+            object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    if (device == null) return
+                    mailbox.networkBack()
+                    relays.sync()
+                }
+            },
+        )
+    }
     /** Uploads and downloads of files at the server (protocol §18), one after another. */
     private val transfers = Executors.newSingleThreadExecutor()
     private val state = MutableStateFlow(CoreState(if (deviceExists(dir) && pins.load() != null) Phase.Locked else Phase.NoPin))
@@ -127,6 +146,7 @@ class AppCore(private val context: Context) {
                 contacts = if (address == null) emptyList() else device.contacts(),
                 requests = if (address == null) emptyList() else device.requests(),
                 groups = if (address == null) emptyList() else device.groups(),
+                callLog = if (address == null) emptyList() else device.callLog(),
                 messagesVersion = it.messagesVersion + 1,
             )
         }
@@ -138,6 +158,11 @@ class AppCore(private val context: Context) {
             MailboxService.start(context)
             relays.sync()
         }
+    }
+
+    private fun refreshCallLog() {
+        val device = device ?: return
+        runCatching { device.callLog() }.getOrNull()?.let { log -> state.update { it.copy(callLog = log) } }
     }
 
     fun messages(contact: Long): List<MessageRecord> = device?.messages(contact) ?: emptyList()
@@ -161,8 +186,13 @@ class AppCore(private val context: Context) {
     }
 
     internal fun onEvents(incoming: List<CoreEvent>) {
-        // A call's events (audio among them, 50 a second) go to the call, not to the screens.
+        // A call's events (audio among them, 50 a second) go to the call, not to the screens; those
+        // that start or end one change the call log.
+        val logged = incoming.any {
+            it is CoreEvent.CallRinging || it is CoreEvent.GroupCallRinging || it is CoreEvent.CallEnded
+        }
         val list = calls.take(incoming)
+        if (logged && list.isEmpty()) refreshCallLog()
         if (list.any { it is CoreEvent.SessionEnded }) {
             // Signed in elsewhere: this device's account is over.
             runCatching { signOut() }

@@ -266,10 +266,25 @@ const MIGRATIONS: &[Migration] = &[
              created_at INTEGER NOT NULL
          );",
     ),
+    Migration::sql(
+        "CREATE TABLE call_log (
+             id INTEGER PRIMARY KEY,
+             stream BLOB NOT NULL UNIQUE,
+             contact INTEGER REFERENCES contacts(id) ON DELETE CASCADE,
+             group_row INTEGER REFERENCES groups(id) ON DELETE CASCADE,
+             outgoing INTEGER NOT NULL,
+             video INTEGER NOT NULL,
+             started_at INTEGER NOT NULL,
+             answered_at INTEGER,
+             ended_at INTEGER,
+             declined INTEGER NOT NULL DEFAULT 0
+         );",
+    ),
 ];
 
 /// Every table that belongs to the signed-in account; signing out empties them.
 const ACCOUNT_TABLES: &[&str] = &[
+    "call_log",
     "downloads",
     "upload_tokens",
     "uploads",

@@ -20,8 +20,14 @@ use tokio::{
 const JOIN_TIMEOUT: Duration = Duration::from_secs(30);
 /// A room lives at most this long once open.
 const MAX_LIFETIME: Duration = Duration::from_secs(6 * 3600);
-/// Frames waiting for a slow member; beyond it the sender waits.
+/// Frames waiting for a slow member; beyond it the sender waits, a while.
 const BACKLOG: usize = 256;
+/// How long a frame may take to go out to a member, or into its backlog.
+const SEND_TIMEOUT: Duration = Duration::from_secs(5);
+/// A member in a ready room is pinged this often, and is gone once silent this long: a device
+/// whose network went leaves its place free to join again (§17.1).
+const PING_EVERY: Duration = Duration::from_secs(5);
+const SILENT_LIMIT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -170,39 +176,55 @@ async fn run(
             },
         }
     }
-    if socket.send(answer(JoinAnswer::Ready)).await.is_err() {
+    if send(socket, answer(JoinAnswer::Ready)).await.is_err() {
         return;
     }
     let end = Instant::now() + MAX_LIFETIME;
+    let mut heard = Instant::now();
+    let mut ping = tokio::time::interval(PING_EVERY);
     loop {
         tokio::select! {
             () = tokio::time::sleep_until(end) => return,
+            _ = ping.tick() => {
+                if heard.elapsed() > SILENT_LIMIT || send(socket, Message::Ping(Default::default())).await.is_err() {
+                    return;
+                }
+            }
             changed = state.changed() => if changed.is_err() || *state.borrow() == State::Closed {
                 // What the one who left sent before it went still goes, in order: its last words
                 // (a call's end, a link's close) must not be lost to the room closing.
                 while let Ok(frame) = inbox.try_recv() {
-                    if socket.send(frame).await.is_err() {
+                    if send(socket, frame).await.is_err() {
                         break;
                     }
                 }
                 return;
             },
             frame = inbox.recv() => match frame {
-                Some(frame) => if socket.send(frame).await.is_err() { return },
+                Some(frame) => if send(socket, frame).await.is_err() { return },
                 None => return,
             },
             received = socket.recv() => match received {
                 Some(Ok(frame @ Message::Binary(_))) => {
+                    heard = Instant::now();
                     // Those in the room now: a group call's room takes members as they come.
                     for other in &rooms.others(room, me) {
-                        // A member that left has no inbox any more; the room closes soon.
-                        let _ = other.send(frame.clone()).await;
+                        // A member that left has no inbox any more; one gone silent is dropped soon.
+                        let _ = tokio::time::timeout(SEND_TIMEOUT, other.send(frame.clone())).await;
                     }
                 }
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => heard = Instant::now(),
                 _ => return,
             },
         }
+    }
+}
+
+/// Sends a frame to this member, unless it takes too long.
+async fn send(socket: &mut WebSocket, frame: Message) -> Result<(), ()> {
+    match tokio::time::timeout(SEND_TIMEOUT, socket.send(frame)).await {
+        Ok(Ok(())) => Ok(()),
+        _ => Err(()),
     }
 }
 

@@ -47,9 +47,17 @@ class Mailbox(private val core: AppCore, private val url: String) {
         core.onConnected(false)
     }
 
+    /** The device has a network again: connect now rather than after the pause. */
+    @Synchronized
+    fun networkBack() {
+        pauseSeconds = 1
+        connect()
+    }
+
     @Synchronized
     private fun connect() {
-        if (!running) return
+        // Already connected, or connecting: a reconnect scheduled earlier finds nothing to do.
+        if (!running || socket != null) return
         socket = client.newWebSocket(Request.Builder().url(url).build(), Listener())
     }
 

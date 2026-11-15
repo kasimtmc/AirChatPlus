@@ -27,16 +27,20 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -44,6 +48,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
@@ -52,11 +58,13 @@ import androidx.compose.ui.unit.dp
 import android.Manifest
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.text.format.DateUtils
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import com.plyg.airchatplus.call.CallPhase
 import com.plyg.airchatplus.call.CallUi
 import com.plyg.airchatplus.core.CallEndReason
+import com.plyg.airchatplus.core.CallKind
 import com.plyg.airchatplus.core.Camera
 import com.plyg.airchat.video.VideoTextureView
 import android.graphics.SurfaceTexture
@@ -79,6 +87,8 @@ fun AppScreen(model: AppViewModel = viewModel()) {
     val core by model.coreState.collectAsStateWithLifecycle()
     val ui by model.state.collectAsStateWithLifecycle()
     val call by model.call.collectAsStateWithLifecycle()
+    // Kept here, so a conversation opened from the calls comes back to them.
+    var tab by rememberSaveable { mutableIntStateOf(0) }
     when {
         call != null && core.phase == Phase.SignedIn -> call?.let { CallScreen(it, core.contacts, core.groups, model) }
         core.phase == Phase.NoPin || core.phase == Phase.Locked -> Page { PinScreen(core.phase == Phase.NoPin, ui, model) }
@@ -87,7 +97,7 @@ fun AppScreen(model: AppViewModel = viewModel()) {
         // A group deleted while open is gone from the list: back to the home screen then.
         ui.group != null && core.groups.any { it.id == ui.group } ->
             GroupScreen(core.groups.first { it.id == ui.group }, core.contacts, ui, model)
-        else -> Page { HomeScreen(core, ui, model) }
+        else -> Page { HomeScreen(core, ui, model, tab) { tab = it } }
     }
 }
 
@@ -184,7 +194,13 @@ private fun AccountScreen(ui: UiState, model: AppViewModel) {
 }
 
 @Composable
-private fun HomeScreen(core: com.plyg.airchatplus.CoreState, ui: UiState, model: AppViewModel) {
+private fun HomeScreen(
+    core: com.plyg.airchatplus.CoreState,
+    ui: UiState,
+    model: AppViewModel,
+    tab: Int,
+    onTab: (Int) -> Unit,
+) {
     var adding by rememberSaveable { mutableStateOf("") }
     Text(core.address.orEmpty(), style = MaterialTheme.typography.titleLarge)
     Text(
@@ -196,7 +212,11 @@ private fun HomeScreen(core: com.plyg.airchatplus.CoreState, ui: UiState, model:
         OutlinedButton(onClick = model::lock, enabled = !ui.busy) { Text(stringResource(R.string.lock)) }
         OutlinedButton(onClick = model::signOut, enabled = !ui.busy) { Text(stringResource(R.string.sign_out)) }
     }
-    HorizontalDivider()
+    PrimaryTabRow(selectedTabIndex = tab) {
+        Tab(selected = tab == 0, onClick = { onTab(0) }, text = { Text(stringResource(R.string.tab_chats)) })
+        Tab(selected = tab == 1, onClick = { onTab(1) }, text = { Text(stringResource(R.string.tab_calls)) })
+    }
+    if (tab == 1) return CallLog(core, model)
     OutlinedTextField(
         value = adding,
         onValueChange = { adding = it },
@@ -254,6 +274,60 @@ private fun HomeScreen(core: com.plyg.airchatplus.CoreState, ui: UiState, model:
     }
     NewGroup(core.contacts.filter { !it.blocked }, ui, model)
 }
+
+/** Calls placed, taken and missed, newest first; one opens its conversation. */
+@Composable
+private fun CallLog(core: com.plyg.airchatplus.CoreState, model: AppViewModel) {
+    val context = LocalContext.current
+    if (core.callLog.isEmpty()) Text(stringResource(R.string.no_calls), style = MaterialTheme.typography.bodySmall)
+    core.callLog.forEach { call ->
+        val (icon, color, label) = when (call.kind) {
+            CallKind.OUTGOING -> Triple(R.drawable.ic_call_made, OUTGOING_COLOR, R.string.call_outgoing)
+            CallKind.INCOMING -> Triple(R.drawable.ic_call_received, INCOMING_COLOR, R.string.call_incoming)
+            CallKind.MISSED -> Triple(R.drawable.ic_call_missed, MaterialTheme.colorScheme.error, R.string.call_missed)
+        }
+        val contact = call.contact?.let { id -> core.contacts.firstOrNull { it.id == id } }
+        val group = call.group?.let { id -> core.groups.firstOrNull { it.id == id } }
+        val time = DateUtils.formatDateTime(
+            context,
+            call.startedAt,
+            DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_SHOW_TIME or DateUtils.FORMAT_ABBREV_MONTH,
+        )
+        val seconds = call.durationMs / 1000
+        val duration = if (seconds > 0) " · %d:%02d".format(seconds / 60, seconds % 60) else ""
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable {
+                    contact?.let { model.openChat(it.id) }
+                    group?.let { model.openGroup(it.id) }
+                }
+                .padding(vertical = 8.dp),
+        ) {
+            Icon(painterResource(icon), contentDescription = stringResource(label), tint = color)
+            Column(Modifier.weight(1f)) {
+                Text(
+                    contact?.address ?: group?.name.orEmpty(),
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = if (call.kind == CallKind.MISSED) color else Color.Unspecified,
+                )
+                Text("${stringResource(label)} · $time$duration", style = MaterialTheme.typography.bodySmall)
+            }
+            if (call.video) {
+                Icon(
+                    painterResource(R.drawable.ic_videocam),
+                    contentDescription = stringResource(R.string.video_call_label),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+private val OUTGOING_COLOR = Color(0xFF1E88E5)
+private val INCOMING_COLOR = Color(0xFF43A047)
 
 @Composable
 private fun NewGroup(contacts: List<ContactRecord>, ui: UiState, model: AppViewModel) {

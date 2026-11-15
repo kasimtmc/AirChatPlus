@@ -17,8 +17,9 @@ import okio.ByteString.Companion.toByteString
  * The core runs the link; this only carries its frames, one at a time, in order.
  */
 class Relays(private val core: AppCore, private val url: String) {
+    // A call's room whose connection went is noticed soon, and joined again (§17.1).
     private val client = OkHttpClient.Builder()
-        .pingInterval(30, TimeUnit.SECONDS)
+        .pingInterval(5, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .build()
     private val worker = Executors.newSingleThreadScheduledExecutor()

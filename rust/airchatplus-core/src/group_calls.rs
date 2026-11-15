@@ -8,7 +8,7 @@
 
 use airchat_media::{CallSelf, GroupVoice};
 use airchat_protocol::{
-    chat::{ChatMessage, StreamId, VideoState},
+    chat::{ChatMessage, EndReason, StreamId, VideoState},
     crypto::{SecretBytes, random},
     group::{self, CALL_ORIGIN_LEN, Content, GroupId},
     identity::PublicIdentity,
@@ -18,8 +18,8 @@ use zeroize::Zeroizing;
 
 use crate::{
     account::Transport,
-    calls::CallStep,
-    device::{Device, DeviceError},
+    calls::{CallStep, RECONNECT_MS},
+    device::{Device, DeviceError, now_ms},
     groups::GroupRow,
     mailbox::{ContactId, Event},
     transfer::{RelayJob, RelayStep},
@@ -41,7 +41,7 @@ pub(crate) struct GroupCallRoom {
     /// place here, from 1.
     members: Vec<(PublicIdentity, String)>,
     /// To be joined (ours, or answered), and joined (the relay said ready).
-    wants_join: bool,
+    pub(crate) wants_join: bool,
     pub(crate) joined: bool,
     /// This time in the room: the frames' origin, and their counter under it (§17.2).
     origin: [u8; CALL_ORIGIN_LEN],
@@ -50,6 +50,9 @@ pub(crate) struct GroupCallRoom {
     pending: Vec<ChatMessage>,
     /// This device's camera, told the others once in the room.
     pub(crate) camera: VideoState,
+    /// When the room's connection dropped: it is joined again for a while, and audio and video
+    /// are dropped meanwhile.
+    lost_at: Option<i64>,
     /// Whose frames come under each origin, from the presence they carry: a leave in the room
     /// names nobody.
     senders: Vec<([u8; CALL_ORIGIN_LEN], ContactId)>,
@@ -114,6 +117,7 @@ impl Device {
             },
             None,
         )?;
+        self.log_call(&id, None, Some(group), true, video);
         self.group_call = Some(GroupCallRoom {
             room: invite.room,
             token: invite.token.clone(),
@@ -135,6 +139,7 @@ impl Device {
             pending: Vec::new(),
             senders: Vec::new(),
             camera: VideoState::Off,
+            lost_at: None,
         });
         let step = self.apply(effects);
         // Nobody is in it yet: that it is empty, handed over at the next tick, could come after
@@ -195,6 +200,7 @@ impl Device {
             pending: Vec::new(),
             senders: Vec::new(),
             camera: VideoState::Off,
+            lost_at: None,
         });
         self.group_call_video = video;
         let mut step = self.apply(effects);
@@ -242,13 +248,20 @@ impl Device {
         call.origin = random::array()?;
         call.counter = 0;
         let (id, camera) = (call.stream, call.camera);
+        let back = call.lost_at.take().is_some();
         let mut step = RelayStep::default();
         let pending = std::mem::take(&mut call.pending);
         for record in &pending {
             step.send.push(call.seal(record)?);
         }
-        // Answered here: the media logic joins now.
-        if let Ok(mut effects) = self.media.join_group_call(id, &[ROOM], me) {
+        if back {
+            // In again after the connection dropped: the others are told, and answer with theirs.
+            let effects = self.media.member_linked(ROOM);
+            let out = self.apply(effects);
+            step.send.extend(out.send.into_iter().map(|(_, frame)| frame));
+            step.events.extend(out.events);
+        } else if let Ok(mut effects) = self.media.join_group_call(id, &[ROOM], me) {
+            // Answered here: the media logic joins now.
             if camera != VideoState::Off
                 && let Ok(on) = self.media.set_group_camera(id, camera)
             {
@@ -326,25 +339,51 @@ impl Device {
     }
 
     /// The room's connection ended: the call goes on without it, which the media logic soon ends.
+    /// The room's connection ended: the call joins the room again for a while (§17.2); the
+    /// others, if any, soon miss this device and find it again once it is back.
     pub(crate) fn group_call_closed(&mut self) {
         let Some(call) = self.group_call.as_mut() else {
             return;
         };
-        if !call.joined {
-            return;
+        if call.joined {
+            call.joined = false;
+            call.lost_at.get_or_insert(now_ms());
+            let effects = self.media.unlinked(ROOM);
+            let step = self.apply(effects);
+            self.call_events.extend(step.events);
         }
-        call.joined = false;
-        call.wants_join = false;
-        let effects = self.media.unlinked(ROOM);
-        let step = self.apply(effects);
-        self.call_events.extend(step.events);
+        if self
+            .group_call
+            .as_ref()
+            .is_some_and(|c| c.wants_join && c.lost_at.is_some())
+        {
+            self.call_events.push(Event::RelayWanted);
+        }
+    }
+
+    /// A group call away from its room too long ends as lost.
+    pub(crate) fn group_call_reconnect_tick(&mut self, now: i64) -> Vec<Event> {
+        let Some(id) = self
+            .group_call
+            .as_ref()
+            .filter(|c| !c.joined && c.lost_at.is_some_and(|at| now - at >= RECONNECT_MS))
+            .map(|c| c.stream)
+        else {
+            return Vec::new();
+        };
+        let effects = self.media.leave_group_call(id, EndReason::Lost).unwrap_or_default();
+        self.apply(effects).events
     }
 
     /// Seals a record of the media logic for the room, holding it until the room is ready.
     pub(crate) fn seal_for_room(&mut self, record: ChatMessage) -> Option<(RoomId, Vec<u8>)> {
         let call = self.group_call.as_mut()?;
         if !call.joined {
-            call.pending.push(record);
+            // Away from the room: what is said meanwhile is not heard later.
+            let media = matches!(record, ChatMessage::CallAudio { .. } | ChatMessage::CallVideo { .. });
+            if !(call.lost_at.is_some() && media) {
+                call.pending.push(record);
+            }
             return None;
         }
         let frame = call.seal(&record).ok()?;
@@ -374,6 +413,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        call_log::CallKind,
         groups::tests::{group_of_three, settle},
         testing::Server,
     };
@@ -555,6 +595,11 @@ mod tests {
                 .any(|e| matches!(e, Event::Call(MediaEvent::CallEnded { id: ended, .. }) if *ended == id))
         );
         assert!(devices[0].group_call.is_none());
+        // A group call in everyone's log: Ayla's out, the others' in.
+        let logged: Vec<_> = devices.iter().map(|d| d.call_log().unwrap()[0].clone()).collect();
+        assert_eq!((logged[0].kind, logged[0].group), (CallKind::Outgoing, Some(g_a)));
+        assert_eq!((logged[1].kind, logged[1].group), (CallKind::Incoming, Some(g_b)));
+        assert_eq!((logged[2].kind, logged[2].contact), (CallKind::Incoming, None));
     }
 
     #[test]
@@ -566,10 +611,50 @@ mod tests {
         let first = ayla.group_call.as_ref().unwrap().origin;
         // Its connection drops; joining again must not count again from 0 under that origin.
         ayla.group_call_closed();
-        ayla.group_call.as_mut().unwrap().wants_join = true;
+        assert_eq!(ayla.relays().unwrap().len(), 1, "joins again");
         ayla.group_call_ready().unwrap();
         let call = ayla.group_call.as_ref().unwrap();
         assert_ne!(call.origin, first);
         assert!(call.counter <= 1);
+    }
+
+    #[test]
+    fn a_member_whose_room_drops_joins_it_again_or_its_call_ends_as_lost() {
+        let server = Server::new();
+        let ([(_a, mut ayla), (_b, mut berk), (_c, mut cem)], [g_a, ..], _) = group_of_three(&server);
+        let id = ayla.start_group_call(&server, g_a, false).unwrap();
+        settle(&server, &mut [&mut ayla, &mut berk, &mut cem]);
+        let room_id = ayla.relays().unwrap()[0].room;
+        let devices: &mut [&mut Device] = &mut [&mut ayla, &mut berk, &mut cem];
+        let mut room = Room::new(room_id, 3);
+        room.join(devices, 0);
+        for who in [1, 2] {
+            let step = devices[who].answer_call(id).unwrap();
+            room.sent(devices, who, step);
+            room.join(devices, who);
+        }
+        // Cem's connection drops; it joins the room again and is heard again.
+        devices[2].relay_closed(&room_id);
+        room.joined.retain(|&who| who != 2);
+        assert!(devices[2].call_tick().events.contains(&Event::RelayWanted));
+        assert!(devices[2].call_audio(id, &[1; 80]).send.is_empty(), "not heard later");
+        assert_eq!(devices[2].relays().unwrap()[0].room, room_id);
+        room.join(devices, 2);
+        let before = heard(&room.events[0]);
+        let step = devices[2].call_audio(id, &[0x5a; 80]);
+        room.sent(devices, 2, step);
+        assert_eq!(heard(&room.events[0]), before + 1);
+        // Cem's drops again and stays away: a minute later its call ends as lost.
+        devices[2].relay_closed(&room_id);
+        room.joined.retain(|&who| who != 2);
+        let step = devices[2].call_tick_at(crate::device::now_ms() + 61_000);
+        assert!(step.events.iter().any(|e| matches!(
+            e,
+            Event::Call(MediaEvent::CallEnded {
+                reason: EndReason::Lost,
+                ..
+            })
+        )));
+        assert!(devices[2].relays().unwrap().is_empty());
     }
 }

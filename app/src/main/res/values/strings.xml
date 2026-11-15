@@ -112,4 +112,11 @@
     <string name="channel_calls">Incoming calls</string>
     <string name="channel_call_ongoing">Call in progress</string>
     <string name="call_ongoing">Call in progress</string>
+    <string name="tab_chats">Chats</string>
+    <string name="tab_calls">Calls</string>
+    <string name="no_calls">No calls yet.</string>
+    <string name="call_outgoing">Outgoing</string>
+    <string name="call_incoming">Incoming</string>
+    <string name="call_missed">Missed</string>
+    <string name="video_call_label">Video call</string>
 </resources>

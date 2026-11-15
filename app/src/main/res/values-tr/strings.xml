@@ -111,4 +111,11 @@
     <string name="channel_calls">Gelen aramalar</string>
     <string name="channel_call_ongoing">Süren arama</string>
     <string name="call_ongoing">Arama sürüyor</string>
+    <string name="tab_chats">Sohbetler</string>
+    <string name="tab_calls">Aramalar</string>
+    <string name="no_calls">Henüz arama yok.</string>
+    <string name="call_outgoing">Giden</string>
+    <string name="call_incoming">Gelen</string>
+    <string name="call_missed">Cevapsız</string>
+    <string name="video_call_label">Görüntülü arama</string>
 </resources>
