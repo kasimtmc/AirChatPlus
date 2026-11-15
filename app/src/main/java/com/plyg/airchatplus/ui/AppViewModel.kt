@@ -197,6 +197,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         core.calls.start(contact, video)
     }
 
+    /** Calls the open group, voice only (the microphone is granted by then). */
+    fun callGroup() {
+        val group = ui.value.group ?: return
+        core.calls.startGroup(group)
+    }
+
     fun setCamera(on: Boolean) = core.calls.setCamera(on)
 
     fun switchCamera() = core.calls.switchCamera()

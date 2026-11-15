@@ -954,6 +954,9 @@ impl Device {
                 self.send_content(group, &newest, &Content::Received(message.message_id), Some(sender))?;
             }
             Content::FileDrop(drop) => events.extend(self.take_group_drop(group, &address, &drop)?),
+            Content::GroupCall { invite, video } => {
+                events.extend(self.take_group_call_invite(group, epoch, &invite, video)?)
+            }
             Content::Deleted => {}
         }
         Ok(events)

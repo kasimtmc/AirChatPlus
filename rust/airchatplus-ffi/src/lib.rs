@@ -238,9 +238,11 @@ pub enum CoreEvent {
         call: Vec<u8>,
         reason: CallEndReason,
     },
-    /// A 20 ms Opus packet of the contact's: into the call's jitter buffer.
+    /// A 20 ms Opus packet of `from` (the contact, or a group call's participant): into its
+    /// jitter buffer.
     CallAudio {
         call: Vec<u8>,
+        from: i64,
         seq: u32,
         packet: Vec<u8>,
     },
@@ -266,6 +268,17 @@ pub enum CoreEvent {
     CallMissed {
         contact: i64,
     },
+    /// A member calls the group: ring.
+    GroupCallRinging {
+        group: i64,
+        call: Vec<u8>,
+        video: bool,
+    },
+    /// Who else is in the group call now, by address.
+    GroupCallChanged {
+        call: Vec<u8>,
+        members: Vec<String>,
+    },
     /// Signed in elsewhere or out: sign out here.
     SessionEnded,
 }
@@ -288,7 +301,7 @@ pub enum Camera {
     Paused,
 }
 
-/// The core's events the platform handles; push-to-talk and group calls are not here yet.
+/// The core's events the platform handles; push-to-talk is not here yet.
 fn events(list: Vec<Event>) -> Vec<CoreEvent> {
     list.into_iter().filter_map(CoreEvent::convert).collect()
 }
@@ -298,6 +311,15 @@ impl CoreEvent {
         Some(match event {
             Event::Call(event) => return Self::call(event),
             Event::CallMissed { contact } => Self::CallMissed { contact },
+            Event::GroupCallRinging { group, call, video } => Self::GroupCallRinging {
+                group,
+                call: call.to_vec(),
+                video,
+            },
+            Event::GroupCallChanged { call, members } => Self::GroupCallChanged {
+                call: call.to_vec(),
+                members,
+            },
             Event::RequestReceived { request, address } => Self::RequestReceived { request, address },
             Event::ContactAdded { contact, address } => Self::ContactAdded { contact, address },
             Event::MessageReceived { contact, message } => Self::MessageReceived { contact, message },
@@ -338,9 +360,13 @@ impl CoreEvent {
                 },
             },
             MediaEvent::Audio {
-                stream, seq, packet, ..
+                stream,
+                from,
+                seq,
+                packet,
             } => Self::CallAudio {
                 call: stream.to_vec(),
+                from,
                 seq,
                 packet: packet.to_vec(),
             },
@@ -750,6 +776,19 @@ impl CoreDevice {
     /// Calls a contact; returns the call's id. Then open the rooms of `relays()`.
     pub fn start_call(&self, transport: Arc<dyn Transport>, contact: i64, video: bool) -> Result<Vec<u8>, CoreError> {
         Ok(self.lock().start_call(&Carrier(transport), contact, video)?.to_vec())
+    }
+
+    /// Calls a group; returns the call's id. Then open the rooms of `relays()`.
+    pub fn start_group_call(
+        &self,
+        transport: Arc<dyn Transport>,
+        group: i64,
+        video: bool,
+    ) -> Result<Vec<u8>, CoreError> {
+        Ok(self
+            .lock()
+            .start_group_call(&Carrier(transport), group, video)?
+            .to_vec())
     }
 
     pub fn answer_call(&self, call: Vec<u8>) -> Result<CallStep, CoreError> {

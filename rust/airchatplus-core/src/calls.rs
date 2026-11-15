@@ -21,6 +21,7 @@ use zeroize::Zeroizing;
 use crate::{
     account::Transport,
     device::{Device, DeviceError, now_ms},
+    group_calls::ROOM,
     mailbox::{ContactId, Event},
     transfer::{RelayJob, RelayStep},
 };
@@ -98,6 +99,9 @@ impl Device {
 
     /// Answers the call ringing here.
     pub fn answer_call(&mut self, id: StreamId) -> Result<CallStep, DeviceError> {
+        if let Some(step) = self.answer_group_call(id) {
+            return Ok(step);
+        }
         let effects = self.media.answer_call(id).map_err(media_error)?;
         Ok(self.apply(effects))
     }
@@ -110,7 +114,12 @@ impl Device {
 
     /// Turns this device's camera on, off, or paused in a call.
     pub fn set_camera(&mut self, id: StreamId, state: VideoState) -> Result<CallStep, DeviceError> {
-        let effects = self.media.set_camera(id, state).map_err(media_error)?;
+        let effects = if self.group_call.as_ref().is_some_and(|c| c.stream == id) {
+            self.media.set_group_camera(id, state)
+        } else {
+            self.media.set_camera(id, state)
+        }
+        .map_err(media_error)?;
         Ok(self.apply(effects))
     }
 
@@ -179,7 +188,11 @@ impl Device {
 
     /// An invite to a call, from a contact's mail: its room is joined at once, unless a call is on.
     pub(crate) fn take_call_invite(&mut self, contact: ContactId, invite: &Invite) -> Vec<Event> {
-        if invite.size != 2 || !self.calls.is_empty() || self.media.call_contact(invite.reference).is_some() {
+        if invite.size != 2
+            || !self.calls.is_empty()
+            || self.group_call.is_some()
+            || self.media.call_contact(invite.reference).is_some()
+        {
             return Vec::new();
         }
         self.calls.insert(
@@ -209,11 +222,15 @@ impl Device {
                 });
             }
         }
+        jobs.extend(self.group_call_job()?);
         Ok(jobs)
     }
 
     /// The call's room is ready: the caller starts the link.
     pub(crate) fn call_ready(&mut self, room: &RoomId) -> Result<RelayStep, DeviceError> {
+        if self.is_group_call_room(room) {
+            return self.group_call_ready();
+        }
         let (contact, opener) = match self.calls.get(room) {
             Some(call) => (call.contact, call.opener),
             None => return Ok(done()),
@@ -234,6 +251,9 @@ impl Device {
 
     /// A frame in a call's room: the link's handshake, then the call's records.
     pub(crate) fn call_frame(&mut self, room: &RoomId, frame: &[u8]) -> Result<RelayStep, DeviceError> {
+        if self.is_group_call_room(room) {
+            return self.group_call_frame(frame);
+        }
         let Some(call) = self.calls.get_mut(room) else {
             return Ok(done());
         };
@@ -292,6 +312,9 @@ impl Device {
 
     /// The call's relay connection ended: the call waits a while, then ends as lost (§17.1).
     pub(crate) fn call_closed(&mut self, room: &RoomId) {
+        if self.is_group_call_room(room) {
+            return self.group_call_closed();
+        }
         let Some(call) = self.calls.remove(room) else {
             return;
         };
@@ -336,9 +359,14 @@ impl Device {
 
     /// Sends what the call logic wants sent over the rooms of its contacts (holding it until a link
     /// is up), leaves the room of a call that ended, and reports the events.
-    fn apply(&mut self, effects: Effects) -> CallStep {
+    pub(crate) fn apply(&mut self, effects: Effects) -> CallStep {
         let mut step = CallStep::default();
         for (contact, message) in effects.send {
+            // A group call's one link is its room (§17.2).
+            if contact == ROOM {
+                step.send.extend(self.seal_for_room(message));
+                continue;
+            }
             let Some((room, call)) = self.calls.iter_mut().find(|(_, call)| call.contact == contact) else {
                 continue;
             };
@@ -352,6 +380,37 @@ impl Device {
             }
         }
         for action in effects.actions {
+            // A group call that ended: its room goes.
+            if let MediaEvent::CallEnded { id, .. } = &action
+                && self.group_call.as_ref().is_some_and(|c| c.stream == *id)
+                && let Some(call) = self.group_call.take()
+            {
+                if call.joined {
+                    step.close.push(call.room);
+                }
+                step.events.push(Event::Call(action));
+                continue;
+            }
+            match &action {
+                MediaEvent::GroupCallRinging { id, group, .. } => {
+                    step.events.push(Event::GroupCallRinging {
+                        group: *group,
+                        call: *id,
+                        video: self.group_call_video,
+                    });
+                    continue;
+                }
+                MediaEvent::GroupCallChanged { id, participants } => {
+                    let members = self
+                        .group_call
+                        .as_ref()
+                        .map(|c| participants.iter().filter_map(|p| c.address(*p)).collect())
+                        .unwrap_or_default();
+                    step.events.push(Event::GroupCallChanged { call: *id, members });
+                    continue;
+                }
+                _ => {}
+            }
             if let MediaEvent::CallEnded { id, .. } = &action
                 && let Some(room) = self
                     .calls

@@ -74,7 +74,7 @@ fun AppScreen(model: AppViewModel = viewModel()) {
     val ui by model.state.collectAsStateWithLifecycle()
     val call by model.call.collectAsStateWithLifecycle()
     when {
-        call != null && core.phase == Phase.SignedIn -> call?.let { CallScreen(it, core.contacts, model) }
+        call != null && core.phase == Phase.SignedIn -> call?.let { CallScreen(it, core.contacts, core.groups, model) }
         core.phase == Phase.NoPin || core.phase == Phase.Locked -> Page { PinScreen(core.phase == Phase.NoPin, ui, model) }
         core.phase == Phase.SignedOut -> Page { AccountScreen(ui, model) }
         ui.chat != null -> core.contacts.firstOrNull { it.id == ui.chat }?.let { ChatScreen(it, ui, model) }
@@ -312,6 +312,7 @@ private fun GroupScreen(group: GroupRecord, contacts: List<ContactRecord>, ui: U
             TextButton(onClick = model::closeGroup) { Text(stringResource(R.string.back)) }
             Text(group.name, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
             if (!group.gone) {
+                CallButton(enabled = !ui.busy, video = false, onCall = model::callGroup)
                 TextButton(onClick = { showMembers = !showMembers }) { Text(stringResource(R.string.members)) }
                 TextButton(onClick = model::leaveGroup, enabled = !ui.busy) { Text(stringResource(R.string.leave)) }
             }
@@ -587,7 +588,7 @@ private fun VideoView(content: VideoTextureView.Content?, onTexture: (SurfaceTex
 }
 
 @Composable
-private fun CallScreen(call: CallUi, contacts: List<ContactRecord>, model: AppViewModel) {
+private fun CallScreen(call: CallUi, contacts: List<ContactRecord>, groups: List<GroupRecord>, model: AppViewModel) {
     val context = LocalContext.current
     val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
         if (results[Manifest.permission.RECORD_AUDIO] == false) model.hangUp() else model.answer()
@@ -615,7 +616,7 @@ private fun CallScreen(call: CallUi, contacts: List<ContactRecord>, model: AppVi
                     .align(Alignment.TopEnd),
             )
         }
-        CallControls(call, contacts, model, videoShown, onAnswer = {
+        CallControls(call, contacts, groups, model, videoShown, onAnswer = {
             val missing = callPermissions(call.video).filter { !granted(context, it) }
             if (missing.isEmpty()) model.answer() else ask.launch(missing.toTypedArray())
         }, onCamera = {
@@ -630,6 +631,7 @@ private fun CallScreen(call: CallUi, contacts: List<ContactRecord>, model: AppVi
 private fun CallControls(
     call: CallUi,
     contacts: List<ContactRecord>,
+    groups: List<GroupRecord>,
     model: AppViewModel,
     videoShown: Boolean,
     onAnswer: () -> Unit,
@@ -642,7 +644,11 @@ private fun CallControls(
             delay(1000)
         }
     }
-    val address = contacts.firstOrNull { it.id == call.contact }?.address.orEmpty()
+    val title = if (call.group != null) {
+        groups.firstOrNull { it.id == call.group }?.name.orEmpty()
+    } else {
+        contacts.firstOrNull { it.id == call.contact }?.address.orEmpty()
+    }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -656,7 +662,7 @@ private fun CallControls(
         },
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Text(address, style = MaterialTheme.typography.headlineSmall)
+        Text(title, style = MaterialTheme.typography.headlineSmall)
         val status = when (call.phase) {
             CallPhase.Calling -> stringResource(R.string.calling)
             CallPhase.RingingThere -> stringResource(R.string.ringing_there)
@@ -676,6 +682,7 @@ private fun CallControls(
             )
         }
         Text(status, style = MaterialTheme.typography.titleMedium)
+        if (call.phase == CallPhase.Talking) call.members.forEach { Text(it, style = MaterialTheme.typography.bodyMedium) }
         Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
             if (call.phase == CallPhase.RingingHere) {
                 Button(onClick = onAnswer) { Text(stringResource(R.string.answer)) }
@@ -687,7 +694,7 @@ private fun CallControls(
                 Button(onClick = model::hangUp) { Text(stringResource(R.string.hang_up)) }
             }
         }
-        if (call.phase != CallPhase.Ended && call.phase != CallPhase.RingingHere) {
+        if (call.phase != CallPhase.Ended && call.phase != CallPhase.RingingHere && call.group == null) {
             Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                 OutlinedButton(onClick = onCamera) {
                     Text(stringResource(if (call.camera) R.string.camera_off else R.string.camera_on))

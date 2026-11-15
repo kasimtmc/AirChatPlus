@@ -31,6 +31,7 @@ enum class CallPhase { Calling, RingingThere, RingingHere, Talking, Ended }
 
 data class CallUi(
     val id: ByteArray,
+    /** The contact called, or 0 in a group call. */
     val contact: Long,
     val phase: CallPhase,
     /** Offered as a video call. */
@@ -46,12 +47,19 @@ data class CallUi(
     val remoteCamera: Camera = Camera.OFF,
     /** The contact's picture as it comes, once frames do. */
     val remoteFormat: VideoFormat? = null,
+    /** The group called, in a group call (§17.2). */
+    val group: Long? = null,
+    /** Who else is in the group call, by address. */
+    val members: List<String> = emptyList(),
 )
 
 /**
  * The call under way (protocol §17): the core runs it; this carries its frames to the relay room,
  * the microphone's packets and the camera's frames to the core, the contact's audio to the speaker
  * and its video to the screen, and ticks the core every second. One call at a time.
+ *
+ * A group call (§17.2) is voice only for now: everyone's audio comes through its one room, and is
+ * mixed.
  *
  * Video (§8.6) goes over the relay from the start: the camera runs while it is on and the call
  * screen shows its preview, and the contact's picture is decoded while the screen shows it.
@@ -85,6 +93,17 @@ class Calls(private val context: Context, private val core: AppCore, private val
         updateVideo()
     }
 
+    /** Calls a group, voice only; the call is on for this device at once. */
+    fun startGroup(group: Long) = worker.execute {
+        val device = core.device ?: return@execute
+        val id = runCatching { device.startGroupCall(core.transport, group, false) }.getOrNull() ?: return@execute
+        state.value = CallUi(id, 0, CallPhase.Calling, group = group)
+        CallService.start(context, false)
+        tick()
+        relays.sync()
+        startVoice(id)
+    }
+
     fun answer() = worker.execute {
         val call = state.value?.takeIf { it.phase == CallPhase.RingingHere } ?: return@execute
         stopRinging()
@@ -112,7 +131,7 @@ class Calls(private val context: Context, private val core: AppCore, private val
 
     /** Turns this device's camera on or off; the caller checked the permission. */
     fun setCamera(on: Boolean) = worker.execute {
-        val call = state.value?.takeIf { it.phase != CallPhase.Ended } ?: return@execute
+        val call = state.value?.takeIf { it.phase != CallPhase.Ended && it.group == null } ?: return@execute
         state.value = call.copy(camera = on && cameraPermitted())
         // Turned on from the screen: the service may now use the camera in the background too.
         if (on && !call.camera) CallService.start(context, true)
@@ -165,7 +184,8 @@ class Calls(private val context: Context, private val core: AppCore, private val
         val (calls, others) = events.partition {
             it is CoreEvent.CallRinging || it is CoreEvent.CallReached || it is CoreEvent.CallAccepted ||
                 it is CoreEvent.CallEnded || it is CoreEvent.CallAudio || it is CoreEvent.CallCamera ||
-                it is CoreEvent.CallVideo || it is CoreEvent.KeyFrameWanted
+                it is CoreEvent.CallVideo || it is CoreEvent.KeyFrameWanted ||
+                it is CoreEvent.GroupCallRinging || it is CoreEvent.GroupCallChanged
         }
         calls.forEach(::on)
         return others
@@ -178,13 +198,16 @@ class Calls(private val context: Context, private val core: AppCore, private val
 
     private fun on(event: CoreEvent) {
         when (event) {
-            is CoreEvent.CallRinging -> {
-                state.value = CallUi(event.call, event.contact, CallPhase.RingingHere, video = event.video)
-                worker.execute {
-                    tick()
-                    ringer.start()
-                    // Away, or the phone locked: the call opens the app full screen.
-                    if (!core.visible) CallNotifications.incoming(context)
+            is CoreEvent.CallRinging ->
+                ring(CallUi(event.call, event.contact, CallPhase.RingingHere, video = event.video))
+            // Group calls are voice only for now.
+            is CoreEvent.GroupCallRinging -> ring(CallUi(event.call, 0, CallPhase.RingingHere, group = event.group))
+            is CoreEvent.GroupCallChanged -> update(event.call) {
+                // Our group call is on once someone answers.
+                if (it.phase == CallPhase.Calling && event.members.isNotEmpty()) {
+                    it.copy(members = event.members, phase = CallPhase.Talking, answeredAt = System.currentTimeMillis())
+                } else {
+                    it.copy(members = event.members)
                 }
             }
             is CoreEvent.CallReached -> update(event.call) { it.copy(phase = CallPhase.RingingThere) }
@@ -205,7 +228,7 @@ class Calls(private val context: Context, private val core: AppCore, private val
             }
             is CoreEvent.CallAudio -> {
                 val call = state.value ?: return
-                if (call.id.contentEquals(event.call)) engine?.push(call.contact, event.seq.toUInt(), event.packet)
+                if (call.id.contentEquals(event.call)) engine?.push(event.from, event.seq.toUInt(), event.packet)
             }
             is CoreEvent.CallCamera -> update(event.call) {
                 it.copy(remoteCamera = event.state, remoteFormat = if (event.state == Camera.ON) it.remoteFormat else null)
@@ -231,6 +254,16 @@ class Calls(private val context: Context, private val core: AppCore, private val
             }
             is CoreEvent.KeyFrameWanted -> sender?.requestKeyFrame()
             else -> {}
+        }
+    }
+
+    private fun ring(call: CallUi) {
+        state.value = call
+        worker.execute {
+            tick()
+            ringer.start()
+            // Away, or the phone locked: the call opens the app full screen.
+            if (!core.visible) CallNotifications.incoming(context)
         }
     }
 

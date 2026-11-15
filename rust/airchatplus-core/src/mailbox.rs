@@ -74,6 +74,17 @@ pub enum Event {
     CallMissed {
         contact: ContactId,
     },
+    /// A member calls a group (§17.2): ring.
+    GroupCallRinging {
+        group: GroupRow,
+        call: [u8; 16],
+        video: bool,
+    },
+    /// Who is in the group call now, by address.
+    GroupCallChanged {
+        call: [u8; 16],
+        members: Vec<String>,
+    },
     /// We were added to a group.
     GroupJoined {
         group: GroupRow,

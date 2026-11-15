@@ -5,6 +5,7 @@ pub mod account;
 pub mod calls;
 pub mod device;
 pub mod files;
+pub mod group_calls;
 pub mod group_files;
 pub mod groups;
 mod keys;

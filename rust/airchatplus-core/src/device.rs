@@ -387,6 +387,9 @@ pub struct Device {
     /// What calls did between two looks of the platform ([`Device::call_tick`]).
     pub(crate) call_events: Vec<Event>,
     pub(crate) call_frames: Vec<(RoomId, Vec<u8>)>,
+    /// The group call this device is in or that rings here (§17.2), and whether it is a video call.
+    pub(crate) group_call: Option<crate::group_calls::GroupCallRoom>,
+    pub(crate) group_call_video: bool,
 }
 
 impl Device {
@@ -431,6 +434,8 @@ impl Device {
             calls: HashMap::new(),
             call_events: Vec::new(),
             call_frames: Vec::new(),
+            group_call: None,
+            group_call_video: false,
         }
     }
 
@@ -481,6 +486,7 @@ impl Device {
         self.media = airchat_media::Media::default();
         self.call_events.clear();
         self.call_frames.clear();
+        self.group_call = None;
         // Group files are kept under their row negated (§16.4).
         let files: Vec<i64> = {
             let mut statement = self.db.prepare(

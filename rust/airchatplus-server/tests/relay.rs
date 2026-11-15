@@ -124,6 +124,33 @@ async fn a_group_room_passes_frames_to_everyone_else() {
 }
 
 #[tokio::test]
+async fn a_group_call_room_is_ready_at_once_and_takes_members_as_they_come() {
+    let address = start().await;
+    let invite = Invite::new(4, Purpose::Call, [5; 16]).unwrap();
+    let mut a = join(address, &invite).await;
+    assert_eq!(answer(&mut a).await, JoinAnswer::Ready, "alone, and ready");
+    send(&mut a, b"to nobody").await;
+    let mut b = join(address, &invite).await;
+    assert_eq!(answer(&mut b).await, JoinAnswer::Ready);
+    send(&mut a, b"to b").await;
+    assert_eq!(
+        next(&mut b).await.unwrap(),
+        b"to b",
+        "what came before b joined is not b's"
+    );
+    let mut c = join(address, &invite).await;
+    assert_eq!(answer(&mut c).await, JoinAnswer::Ready);
+    send(&mut b, b"to a and c").await;
+    assert_eq!(next(&mut a).await.unwrap(), b"to a and c");
+    assert_eq!(next(&mut c).await.unwrap(), b"to a and c");
+    let mut d = join(address, &invite).await;
+    assert_eq!(answer(&mut d).await, JoinAnswer::Ready);
+    // Full at four.
+    let mut e = join(address, &invite).await;
+    assert_eq!(answer(&mut e).await, JoinAnswer::Refused);
+}
+
+#[tokio::test]
 async fn a_room_nobody_else_joined_is_gone_when_its_opener_leaves() {
     let address = start().await;
     let invite = Invite::new(2, Purpose::File, [4; 16]).unwrap();

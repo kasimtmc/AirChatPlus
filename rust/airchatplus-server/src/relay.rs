@@ -1,5 +1,6 @@
-//! Relay rooms (protocol §15.2), in memory only: members join with the room's token, wait until
-//! all are there, then every frame one sends goes to the others, unchanged. Nothing is stored and
+//! Relay rooms (protocol §15.2), in memory only: members join with the room's token; a room of two
+//! waits until both are there, a room of more (a group call, §17.2) is ready at once; then every
+//! frame one sends goes to the others in the room, unchanged. Nothing is stored and
 //! nothing is logged; a room is gone when it closes.
 
 use std::{
@@ -70,14 +71,20 @@ impl Rooms {
             }
             Some(room) => {
                 let full = room.members.len() >= usize::from(room.join.size);
-                if !room.join.matches(&join) || full || *room.state.borrow() != State::Waiting {
+                // A room of two takes its second member while it waits; a larger one, until full.
+                let open = match *room.state.borrow() {
+                    State::Waiting => true,
+                    State::Ready => room.join.size > 2,
+                    State::Closed => false,
+                };
+                if !room.join.matches(&join) || full || !open {
                     return None;
                 }
                 room
             }
         };
         room.members.push((me, inbox_in));
-        if room.members.len() == usize::from(room.join.size) {
+        if room.members.len() == usize::from(room.join.size) || room.join.size > 2 {
             room.state.send_replace(State::Ready);
         }
         Some((me, inbox, room.state.subscribe()))
@@ -166,7 +173,6 @@ async fn run(
     if socket.send(answer(JoinAnswer::Ready)).await.is_err() {
         return;
     }
-    let others = rooms.others(room, me);
     let end = Instant::now() + MAX_LIFETIME;
     loop {
         tokio::select! {
@@ -187,7 +193,8 @@ async fn run(
             },
             received = socket.recv() => match received {
                 Some(Ok(frame @ Message::Binary(_))) => {
-                    for other in &others {
+                    // Those in the room now: a group call's room takes members as they come.
+                    for other in &rooms.others(room, me) {
                         // A member that left has no inbox any more; the room closes soon.
                         let _ = other.send(frame.clone()).await;
                     }
