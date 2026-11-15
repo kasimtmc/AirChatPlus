@@ -71,12 +71,15 @@ class Calls(private val context: Context, private val core: AppCore, private val
     @Volatile private var sendingFor: ByteArray? = null
     private val state = MutableStateFlow<CallUi?>(null)
     val states: StateFlow<CallUi?> = state.asStateFlow()
+    private val ringer = Ringer(context)
 
     /** Calls a contact; a video call starts with the camera on. */
     fun start(contact: Long, video: Boolean) = worker.execute {
         val device = core.device ?: return@execute
         val id = runCatching { device.startCall(core.transport, contact, video) }.getOrNull() ?: return@execute
         state.value = CallUi(id, contact, CallPhase.Calling, video = video, speaker = video, camera = video)
+        // Placed from the app in front: the service that keeps the microphone going can start now.
+        CallService.start(context, video)
         tick()
         relays.sync()
         updateVideo()
@@ -84,7 +87,9 @@ class Calls(private val context: Context, private val core: AppCore, private val
 
     fun answer() = worker.execute {
         val call = state.value?.takeIf { it.phase == CallPhase.RingingHere } ?: return@execute
+        stopRinging()
         val step = sealed { core.device?.answerCall(call.id) } ?: return@execute
+        CallService.start(context, call.video)
         // Only the caller hears of the answer; here the call is on now.
         update(call.id) {
             it.copy(
@@ -109,6 +114,8 @@ class Calls(private val context: Context, private val core: AppCore, private val
     fun setCamera(on: Boolean) = worker.execute {
         val call = state.value?.takeIf { it.phase != CallPhase.Ended } ?: return@execute
         state.value = call.copy(camera = on && cameraPermitted())
+        // Turned on from the screen: the service may now use the camera in the background too.
+        if (on && !call.camera) CallService.start(context, true)
         updateVideo()
     }
 
@@ -144,6 +151,7 @@ class Calls(private val context: Context, private val core: AppCore, private val
     }
 
     fun hangUp() = worker.execute {
+        stopRinging()
         val call = state.value ?: return@execute
         if (call.phase == CallPhase.Ended) {
             state.value = null
@@ -172,7 +180,12 @@ class Calls(private val context: Context, private val core: AppCore, private val
         when (event) {
             is CoreEvent.CallRinging -> {
                 state.value = CallUi(event.call, event.contact, CallPhase.RingingHere, video = event.video)
-                worker.execute { tick() }
+                worker.execute {
+                    tick()
+                    ringer.start()
+                    // Away, or the phone locked: the call opens the app full screen.
+                    if (!core.visible) CallNotifications.incoming(context)
+                }
             }
             is CoreEvent.CallReached -> update(event.call) { it.copy(phase = CallPhase.RingingThere) }
             is CoreEvent.CallAccepted -> {
@@ -282,8 +295,15 @@ class Calls(private val context: Context, private val core: AppCore, private val
         step?.let(::events)
     }
 
+    private fun stopRinging() {
+        ringer.stop()
+        CallNotifications.cancelIncoming(context)
+    }
+
     /** The call is over: microphone, speaker, camera and decoder stop. */
     private fun endMedia() {
+        stopRinging()
+        CallService.stop(context)
         engine?.close()
         engine = null
         sendingFor = null

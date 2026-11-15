@@ -13,6 +13,11 @@
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <!-- Video calls (protocol §8.6): asked before the camera first goes on. Frames stay in memory. -->
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- A call under way goes on in the background; an incoming one opens the app full screen. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+    <uses-permission android:name="android.permission.VIBRATE" />
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
 
     <application
@@ -42,6 +47,13 @@
             android:name=".mailbox.MailboxService"
             android:exported="false"
             android:foregroundServiceType="remoteMessaging" />
+        <service
+            android:name=".call.CallService"
+            android:exported="false"
+            android:foregroundServiceType="microphone|camera" />
+        <receiver
+            android:name=".call.CallActionReceiver"
+            android:exported="false" />
     </application>
 
 </manifest>

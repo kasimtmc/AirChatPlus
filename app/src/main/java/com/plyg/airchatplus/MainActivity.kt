@@ -1,6 +1,7 @@
 package com.plyg.airchatplus
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -13,9 +14,16 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
+import androidx.lifecycle.lifecycleScope
 import com.plyg.airchatplus.ui.AppScreen
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
+    companion object {
+        /** "Answer" on the incoming-call notification. */
+        const val ACTION_ANSWER = "com.plyg.airchatplus.action.ANSWER_CALL"
+    }
+
     override fun onStart() {
         super.onStart()
         (application as AirChatPlusApp).core.visible = true
@@ -41,6 +49,29 @@ class MainActivity : ComponentActivity() {
             MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
                 Surface { AppScreen() }
             }
+        }
+        handle(intent)
+        // A call comes in or goes on: show over the phone's lock screen and wake it. The app's own
+        // PIN lock still hides who calls.
+        val calls = (application as AirChatPlusApp).core.calls
+        lifecycleScope.launch {
+            calls.states.collect { call ->
+                setShowWhenLocked(call != null)
+                setTurnScreenOn(call != null)
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handle(intent)
+    }
+
+    /** Answer on the notification: answered here, once the microphone may be used. */
+    private fun handle(intent: Intent?) {
+        if (intent?.action != ACTION_ANSWER) return
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            (application as AirChatPlusApp).core.calls.answer()
         }
     }
 }

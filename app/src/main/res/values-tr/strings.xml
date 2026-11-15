@@ -108,4 +108,7 @@
     <string name="camera_on">Kamerayı aç</string>
     <string name="camera_off">Kamerayı kapat</string>
     <string name="switch_camera">Kamerayı çevir</string>
+    <string name="channel_calls">Gelen aramalar</string>
+    <string name="channel_call_ongoing">Süren arama</string>
+    <string name="call_ongoing">Arama sürüyor</string>
 </resources>

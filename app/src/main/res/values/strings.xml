@@ -109,4 +109,7 @@
     <string name="camera_on">Camera on</string>
     <string name="camera_off">Camera off</string>
     <string name="switch_camera">Switch camera</string>
+    <string name="channel_calls">Incoming calls</string>
+    <string name="channel_call_ongoing">Call in progress</string>
+    <string name="call_ongoing">Call in progress</string>
 </resources>
