@@ -8,7 +8,7 @@
 
 use airchat_media::{CallSelf, GroupVoice};
 use airchat_protocol::{
-    chat::{ChatMessage, StreamId},
+    chat::{ChatMessage, StreamId, VideoState},
     crypto::{SecretBytes, random},
     group::{self, CALL_ORIGIN_LEN, Content, GroupId},
     identity::PublicIdentity,
@@ -48,6 +48,8 @@ pub(crate) struct GroupCallRoom {
     counter: u32,
     /// Records for the room until it is ready.
     pending: Vec<ChatMessage>,
+    /// This device's camera, told the others once in the room.
+    pub(crate) camera: VideoState,
     /// Whose frames come under each origin, from the presence they carry: a leave in the room
     /// names nobody.
     senders: Vec<([u8; CALL_ORIGIN_LEN], ContactId)>,
@@ -132,6 +134,7 @@ impl Device {
             counter: 0,
             pending: Vec::new(),
             senders: Vec::new(),
+            camera: VideoState::Off,
         });
         let step = self.apply(effects);
         // Nobody is in it yet: that it is empty, handed over at the next tick, could come after
@@ -191,6 +194,7 @@ impl Device {
             counter: 0,
             pending: Vec::new(),
             senders: Vec::new(),
+            camera: VideoState::Off,
         });
         self.group_call_video = video;
         let mut step = self.apply(effects);
@@ -237,14 +241,20 @@ impl Device {
         // A counter never restarts under an origin (§17.2): each join takes a new one.
         call.origin = random::array()?;
         call.counter = 0;
-        let id = call.stream;
+        let (id, camera) = (call.stream, call.camera);
         let mut step = RelayStep::default();
         let pending = std::mem::take(&mut call.pending);
         for record in &pending {
             step.send.push(call.seal(record)?);
         }
         // Answered here: the media logic joins now.
-        if let Ok(effects) = self.media.join_group_call(id, &[ROOM], me) {
+        if let Ok(mut effects) = self.media.join_group_call(id, &[ROOM], me) {
+            if camera != VideoState::Off
+                && let Ok(on) = self.media.set_group_camera(id, camera)
+            {
+                effects.send.extend(on.send);
+                effects.actions.extend(on.actions);
+            }
             let out = self.apply(effects);
             step.send.extend(out.send.into_iter().map(|(_, frame)| frame));
             step.events.extend(out.events);
@@ -360,6 +370,7 @@ fn done() -> RelayStep {
 #[cfg(test)]
 mod tests {
     use airchat_media::Event as MediaEvent;
+    use airchat_protocol::chat::VideoState;
 
     use super::*;
     use crate::{
@@ -450,10 +461,15 @@ mod tests {
             let step = devices[who].answer_call(id).unwrap();
             room.sent(devices, who, step);
             assert_eq!(devices[who].relays().unwrap()[0].room, room_id);
+            if who == 2 {
+                // Cem's camera goes on as it answers: the others hear of it once Cem is in.
+                let step = devices[2].set_camera(id, VideoState::On).unwrap();
+                assert!(step.send.is_empty());
+            }
             room.join(devices, who);
         }
         // Everyone hears of everyone else.
-        let members = |events: &[Event]| -> Vec<String> {
+        let numbered = |events: &[Event]| -> Vec<(ContactId, String)> {
             events
                 .iter()
                 .rev()
@@ -463,6 +479,7 @@ mod tests {
                 })
                 .unwrap_or_default()
         };
+        let members = |events: &[Event]| -> Vec<String> { numbered(events).into_iter().map(|(_, a)| a).collect() };
         let mut seen_by_ayla = members(&room.events[0]);
         seen_by_ayla.sort();
         assert_eq!(seen_by_ayla, ["berk@chat.example.org", "cem@chat.example.org"]);
@@ -484,6 +501,46 @@ mod tests {
         }
         assert_eq!(heard(&room.events[1]), 3);
         assert_eq!(heard(&room.events[2]), 3);
+        // Berk's camera: the others hear of it, and get its frames, under Berk's number.
+        let berk_number = numbered(&room.events[2])
+            .into_iter()
+            .find(|(_, address)| address == "berk@chat.example.org")
+            .map(|(number, _)| number)
+            .unwrap();
+        let cem_number = numbered(&room.events[1])
+            .into_iter()
+            .find(|(_, address)| address == "cem@chat.example.org")
+            .map(|(number, _)| number)
+            .unwrap();
+        assert!(room.events[0].iter().any(|e| matches!(
+            e,
+            Event::Call(MediaEvent::VideoStateChanged { from, state: VideoState::On, .. }) if *from == cem_number
+        )));
+        let step = devices[1].set_camera(id, VideoState::On).unwrap();
+        room.sent(devices, 1, step);
+        for who in [0, 2] {
+            assert!(room.events[who].iter().any(|e| matches!(
+                e,
+                Event::Call(MediaEvent::VideoStateChanged { from, state: VideoState::On, .. }) if *from == berk_number
+            )));
+        }
+        let frame = vec![0x17; 3000];
+        let step = devices[1].call_video(id, true, 0, (640, 480), &frame).unwrap();
+        room.sent(devices, 1, step);
+        for who in [0, 2] {
+            assert!(room.events[who].iter().any(|e| matches!(
+                e,
+                Event::Call(MediaEvent::Video { from, key: true, frame: got, .. }) if *from == berk_number && **got == frame
+            )));
+        }
+        // Cem cannot decode it any more: Berk is asked for a key frame.
+        let step = devices[2].request_key_frame(id, berk_number).unwrap();
+        room.sent(devices, 2, step);
+        assert!(
+            room.events[1]
+                .iter()
+                .any(|e| matches!(e, Event::Call(MediaEvent::KeyFrameRequested { id: asked }) if *asked == id))
+        );
         // Cem leaves; the others go on, then Berk leaves and Ayla's call is over.
         let step = devices[2].hang_up(id);
         assert_eq!(step.close, [room_id]);

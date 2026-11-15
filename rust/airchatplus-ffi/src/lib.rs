@@ -246,14 +246,16 @@ pub enum CoreEvent {
         seq: u32,
         packet: Vec<u8>,
     },
-    /// The contact's camera went on, off or paused.
+    /// The camera of `from` (the contact, or a group call's participant) went on, off or paused.
     CallCamera {
         call: Vec<u8>,
+        from: i64,
         state: Camera,
     },
-    /// A whole frame of the contact's video: H.264, Annex B.
+    /// A whole frame of the video of `from`: H.264, Annex B.
     CallVideo {
         call: Vec<u8>,
+        from: i64,
         key: bool,
         rotation: u8,
         width: u16,
@@ -274,13 +276,21 @@ pub enum CoreEvent {
         call: Vec<u8>,
         video: bool,
     },
-    /// Who else is in the group call now, by address.
+    /// Who else is in the group call now.
     GroupCallChanged {
         call: Vec<u8>,
-        members: Vec<String>,
+        members: Vec<CallMember>,
     },
     /// Signed in elsewhere or out: sign out here.
     SessionEnded,
+}
+
+/// A participant of a group call: its number in the call (the `from` of its audio and video), and
+/// its address.
+#[derive(uniffi::Record)]
+pub struct CallMember {
+    pub member: i64,
+    pub address: String,
 }
 
 #[derive(uniffi::Enum, Clone, Copy)]
@@ -318,7 +328,10 @@ impl CoreEvent {
             },
             Event::GroupCallChanged { call, members } => Self::GroupCallChanged {
                 call: call.to_vec(),
-                members,
+                members: members
+                    .into_iter()
+                    .map(|(member, address)| CallMember { member, address })
+                    .collect(),
             },
             Event::RequestReceived { request, address } => Self::RequestReceived { request, address },
             Event::ContactAdded { contact, address } => Self::ContactAdded { contact, address },
@@ -370,8 +383,9 @@ impl CoreEvent {
                 seq,
                 packet: packet.to_vec(),
             },
-            MediaEvent::VideoStateChanged { id, state, .. } => Self::CallCamera {
+            MediaEvent::VideoStateChanged { id, from, state } => Self::CallCamera {
                 call: id.to_vec(),
+                from,
                 state: match state {
                     VideoState::On => Camera::On,
                     VideoState::Paused => Camera::Paused,
@@ -385,9 +399,10 @@ impl CoreEvent {
                 width,
                 height,
                 frame,
-                ..
+                from,
             } => Self::CallVideo {
                 call: stream.to_vec(),
+                from,
                 key,
                 rotation,
                 width,
@@ -830,8 +845,8 @@ impl CoreDevice {
             .into())
     }
 
-    pub fn request_key_frame(&self, call: Vec<u8>) -> Result<CallStep, CoreError> {
-        Ok(self.lock().request_key_frame(stream(&call)?)?.into())
+    pub fn request_key_frame(&self, call: Vec<u8>, from: i64) -> Result<CallStep, CoreError> {
+        Ok(self.lock().request_key_frame(stream(&call)?, from)?.into())
     }
 
     /// Every second while a call is on.

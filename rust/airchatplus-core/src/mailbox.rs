@@ -80,10 +80,11 @@ pub enum Event {
         call: [u8; 16],
         video: bool,
     },
-    /// Who is in the group call now, by address.
+    /// Who is in the group call now: each one's number in the call (the `from` of its audio and
+    /// video), and address.
     GroupCallChanged {
         call: [u8; 16],
-        members: Vec<String>,
+        members: Vec<(ContactId, String)>,
     },
     /// We were added to a group.
     GroupJoined {

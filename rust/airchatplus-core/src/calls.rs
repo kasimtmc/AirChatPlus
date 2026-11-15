@@ -114,7 +114,12 @@ impl Device {
 
     /// Turns this device's camera on, off, or paused in a call.
     pub fn set_camera(&mut self, id: StreamId, state: VideoState) -> Result<CallStep, DeviceError> {
-        let effects = if self.group_call.as_ref().is_some_and(|c| c.stream == id) {
+        let effects = if let Some(call) = self.group_call.as_mut().filter(|c| c.stream == id) {
+            // Answered but not in the room yet: the others hear of it once it is.
+            call.camera = state;
+            if !call.joined {
+                return Ok(CallStep::default());
+            }
             self.media.set_group_camera(id, state)
         } else {
             self.media.set_camera(id, state)
@@ -148,9 +153,15 @@ impl Device {
         }))
     }
 
-    /// The platform cannot decode the contact's video from here on: ask for a key frame.
-    pub fn request_key_frame(&mut self, id: StreamId) -> Result<CallStep, DeviceError> {
-        let effects = self.media.request_key_frame(id).map_err(media_error)?;
+    /// The platform cannot decode the video of `from` (the contact, or a group call's participant)
+    /// from here on: ask for a key frame.
+    pub fn request_key_frame(&mut self, id: StreamId, from: ContactId) -> Result<CallStep, DeviceError> {
+        let effects = if self.group_call.as_ref().is_some_and(|c| c.stream == id) {
+            self.media.request_member_key_frame(id, from)
+        } else {
+            self.media.request_key_frame(id)
+        }
+        .map_err(media_error)?;
         Ok(self.apply(effects))
     }
 
@@ -404,7 +415,7 @@ impl Device {
                     let members = self
                         .group_call
                         .as_ref()
-                        .map(|c| participants.iter().filter_map(|p| c.address(*p)).collect())
+                        .map(|c| participants.iter().filter_map(|&p| Some((p, c.address(p)?))).collect())
                         .unwrap_or_default();
                     step.events.push(Event::GroupCallChanged { call: *id, members });
                     continue;

@@ -1,6 +1,7 @@
 package com.plyg.airchatplus.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
@@ -8,11 +9,13 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -31,8 +34,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -45,6 +50,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import android.Manifest
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
@@ -312,9 +318,14 @@ private fun GroupScreen(group: GroupRecord, contacts: List<ContactRecord>, ui: U
             TextButton(onClick = model::closeGroup) { Text(stringResource(R.string.back)) }
             Text(group.name, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
             if (!group.gone) {
-                CallButton(enabled = !ui.busy, video = false, onCall = model::callGroup)
                 TextButton(onClick = { showMembers = !showMembers }) { Text(stringResource(R.string.members)) }
                 TextButton(onClick = model::leaveGroup, enabled = !ui.busy) { Text(stringResource(R.string.leave)) }
+            }
+        }
+        if (!group.gone) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                CallButton(enabled = !ui.busy, video = false, onCall = { model.callGroup(false) })
+                CallButton(enabled = !ui.busy, video = true, onCall = { model.callGroup(true) })
             }
         }
         if (group.gone) Text(stringResource(R.string.group_ended), style = MaterialTheme.typography.bodySmall)
@@ -596,9 +607,26 @@ private fun CallScreen(call: CallUi, contacts: List<ContactRecord>, groups: List
     val askCamera = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
         if (ok) model.setCamera(true)
     }
-    val videoShown = call.phase == CallPhase.Talking && (call.camera || call.remoteCamera == Camera.ON)
+    val groupVideo = call.group != null && call.phase == CallPhase.Talking &&
+        (call.camera || call.memberCameras.values.any { it != Camera.OFF })
+    val videoShown = groupVideo || call.phase == CallPhase.Talking && (call.camera || call.remoteCamera == Camera.ON)
+    val onAnswer = {
+        val missing = callPermissions(call.video).filter { !granted(context, it) }
+        if (missing.isEmpty()) model.answer() else ask.launch(missing.toTypedArray())
+    }
+    val onCamera = {
+        if (call.camera) model.setCamera(false)
+        else if (granted(context, Manifest.permission.CAMERA)) model.setCamera(true)
+        else askCamera.launch(Manifest.permission.CAMERA)
+    }
     Box(Modifier.fillMaxSize()) {
-        if (call.phase == CallPhase.Talking && call.remoteCamera == Camera.ON) {
+        if (groupVideo) {
+            Column(Modifier.fillMaxSize()) {
+                GroupVideo(call, model, Modifier.weight(1f).fillMaxWidth().statusBarsPadding())
+                CallControls(call, contacts, groups, model, true, onAnswer, onCamera, Modifier.fillMaxWidth())
+            }
+        }
+        if (call.group == null && call.phase == CallPhase.Talking && call.remoteCamera == Camera.ON) {
             VideoView(
                 content = call.remoteFormat?.let { VideoTextureView.Content(it.width, it.height, it.rotation, fill = true) },
                 onTexture = model::setRemoteView,
@@ -616,14 +644,51 @@ private fun CallScreen(call: CallUi, contacts: List<ContactRecord>, groups: List
                     .align(Alignment.TopEnd),
             )
         }
-        CallControls(call, contacts, groups, model, videoShown, onAnswer = {
-            val missing = callPermissions(call.video).filter { !granted(context, it) }
-            if (missing.isEmpty()) model.answer() else ask.launch(missing.toTypedArray())
-        }, onCamera = {
-            if (call.camera) model.setCamera(false)
-            else if (granted(context, Manifest.permission.CAMERA)) model.setCamera(true)
-            else askCamera.launch(Manifest.permission.CAMERA)
-        })
+        if (!groupVideo) CallControls(call, contacts, groups, model, videoShown, onAnswer, onCamera)
+    }
+}
+
+/**
+ * A group call with cameras on: the pictures of the others whose cameras are on (four at most),
+ * one or two above each other, three or four two by two. Portrait only: across, the controls would
+ * leave the pictures no room.
+ */
+@Composable
+private fun GroupVideo(call: CallUi, model: AppViewModel, modifier: Modifier) {
+    val activity = LocalActivity.current
+    DisposableEffect(activity) {
+        val before = activity?.requestedOrientation
+        activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        onDispose { if (before != null) activity.requestedOrientation = before }
+    }
+    val shown = call.members
+        .filter { (call.memberCameras[it.member] ?: Camera.OFF) != Camera.OFF }
+        .take(CallUi.MAX_GROUP_CAMERAS)
+    Column(modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        for (row in shown.chunked(if (shown.size <= 2) 1 else 2)) {
+            Row(Modifier.weight(1f).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                for (member in row) {
+                    key(member.member) {
+                        Box(Modifier.weight(1f).fillMaxHeight()) {
+                            // Paused: the name only, until it comes back.
+                            if (call.memberCameras[member.member] == Camera.ON) {
+                                val format = call.memberFormats[member.member]
+                                VideoView(
+                                    content = format?.let { VideoTextureView.Content(it.width, it.height, it.rotation, fill = true) },
+                                    onTexture = { model.setMemberView(member.member, it) },
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            }
+                            Text(
+                                member.address,
+                                style = MaterialTheme.typography.labelMedium,
+                                modifier = Modifier.align(Alignment.BottomStart).padding(8.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -636,6 +701,7 @@ private fun CallControls(
     videoShown: Boolean,
     onAnswer: () -> Unit,
     onCamera: () -> Unit,
+    modifier: Modifier = Modifier.fillMaxSize(),
 ) {
     var now by remember { mutableStateOf(System.currentTimeMillis()) }
     LaunchedEffect(call.phase) {
@@ -650,8 +716,7 @@ private fun CallControls(
         contacts.firstOrNull { it.id == call.contact }?.address.orEmpty()
     }
     Column(
-        modifier = Modifier
-            .fillMaxSize()
+        modifier = modifier
             .safeDrawingPadding()
             .padding(32.dp),
         // Over a picture the controls keep to the bottom.
@@ -682,7 +747,9 @@ private fun CallControls(
             )
         }
         Text(status, style = MaterialTheme.typography.titleMedium)
-        if (call.phase == CallPhase.Talking) call.members.forEach { Text(it, style = MaterialTheme.typography.bodyMedium) }
+        if (call.phase == CallPhase.Talking && call.members.isNotEmpty()) {
+            Text(call.members.joinToString { it.address }, style = MaterialTheme.typography.bodyMedium)
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
             if (call.phase == CallPhase.RingingHere) {
                 Button(onClick = onAnswer) { Text(stringResource(R.string.answer)) }
@@ -694,10 +761,13 @@ private fun CallControls(
                 Button(onClick = model::hangUp) { Text(stringResource(R.string.hang_up)) }
             }
         }
-        if (call.phase != CallPhase.Ended && call.phase != CallPhase.RingingHere && call.group == null) {
+        if (call.phase != CallPhase.Ended && call.phase != CallPhase.RingingHere) {
             Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                OutlinedButton(onClick = onCamera) {
-                    Text(stringResource(if (call.camera) R.string.camera_off else R.string.camera_on))
+                // Four cameras at most in a group call.
+                if (call.camera || call.group == null || call.groupCameraRoom) {
+                    OutlinedButton(onClick = onCamera) {
+                        Text(stringResource(if (call.camera) R.string.camera_off else R.string.camera_on))
+                    }
                 }
                 if (call.camera) {
                     OutlinedButton(onClick = model::switchCamera) { Text(stringResource(R.string.switch_camera)) }

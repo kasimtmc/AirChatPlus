@@ -13,12 +13,14 @@ import com.plyg.airchat.video.VideoFrame
 import com.plyg.airchat.video.VideoReceiver
 import com.plyg.airchatplus.AppCore
 import com.plyg.airchatplus.core.CallEndReason
+import com.plyg.airchatplus.core.CallMember
 import com.plyg.airchatplus.core.CallStep
 import com.plyg.airchatplus.core.Camera
 import com.plyg.airchatplus.core.CoreEvent
 import com.plyg.airchatplus.core.JitterBuffer
 import com.plyg.airchatplus.core.Playout
 import com.plyg.airchatplus.mailbox.Relays
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
@@ -49,17 +51,27 @@ data class CallUi(
     val remoteFormat: VideoFormat? = null,
     /** The group called, in a group call (§17.2). */
     val group: Long? = null,
-    /** Who else is in the group call, by address. */
-    val members: List<String> = emptyList(),
-)
+    /** Who else is in the group call. */
+    val members: List<CallMember> = emptyList(),
+    /** The cameras of the others in the group call, and their pictures as they come, by number. */
+    val memberCameras: Map<Long, Camera> = emptyMap(),
+    val memberFormats: Map<Long, VideoFormat> = emptyMap(),
+) {
+    /** In a group call, a camera may go on while fewer than four are on. */
+    val groupCameraRoom: Boolean get() = memberCameras.count { it.value == Camera.ON } < MAX_GROUP_CAMERAS
+
+    companion object {
+        const val MAX_GROUP_CAMERAS = 4
+    }
+}
 
 /**
  * The call under way (protocol §17): the core runs it; this carries its frames to the relay room,
  * the microphone's packets and the camera's frames to the core, the contact's audio to the speaker
  * and its video to the screen, and ticks the core every second. One call at a time.
  *
- * A group call (§17.2) is voice only for now: everyone's audio comes through its one room, and is
- * mixed.
+ * A group call (§17.2) goes through its one room: everyone's audio is mixed, and the pictures of
+ * those whose cameras are on (four at most) are decoded each on its own.
  *
  * Video (§8.6) goes over the relay from the start: the camera runs while it is on and the call
  * screen shows its preview, and the contact's picture is decoded while the screen shows it.
@@ -73,6 +85,9 @@ class Calls(private val context: Context, private val core: AppCore, private val
     private var preview: SurfaceTexture? = null
     private var remoteTexture: SurfaceTexture? = null
     private var remoteSurface: Surface? = null
+    /** A group call: the textures the participants' pictures are drawn on, and their decoders. */
+    private val memberViews = mutableMapOf<Long, Pair<SurfaceTexture, Surface>>()
+    private val memberReceivers = ConcurrentHashMap<Long, VideoReceiver>()
     /** What the core was last told of the camera. */
     private var announced: Camera? = null
     /** The call whose frames the camera sends now; null while it sends none. */
@@ -93,15 +108,16 @@ class Calls(private val context: Context, private val core: AppCore, private val
         updateVideo()
     }
 
-    /** Calls a group, voice only; the call is on for this device at once. */
-    fun startGroup(group: Long) = worker.execute {
+    /** Calls a group; the call is on for this device at once, a video call with the camera on. */
+    fun startGroup(group: Long, video: Boolean) = worker.execute {
         val device = core.device ?: return@execute
-        val id = runCatching { device.startGroupCall(core.transport, group, false) }.getOrNull() ?: return@execute
-        state.value = CallUi(id, 0, CallPhase.Calling, group = group)
-        CallService.start(context, false)
+        val id = runCatching { device.startGroupCall(core.transport, group, video) }.getOrNull() ?: return@execute
+        state.value = CallUi(id, 0, CallPhase.Calling, video = video, speaker = video, camera = video, group = group)
+        CallService.start(context, video)
         tick()
         relays.sync()
         startVoice(id)
+        updateVideo()
     }
 
     fun answer() = worker.execute {
@@ -131,7 +147,9 @@ class Calls(private val context: Context, private val core: AppCore, private val
 
     /** Turns this device's camera on or off; the caller checked the permission. */
     fun setCamera(on: Boolean) = worker.execute {
-        val call = state.value?.takeIf { it.phase != CallPhase.Ended && it.group == null } ?: return@execute
+        val call = state.value?.takeIf { it.phase != CallPhase.Ended } ?: return@execute
+        // Four cameras at most in a group call.
+        if (on && !call.camera && call.group != null && !call.groupCameraRoom) return@execute
         state.value = call.copy(camera = on && cameraPermitted())
         // Turned on from the screen: the service may now use the camera in the background too.
         if (on && !call.camera) CallService.start(context, true)
@@ -169,6 +187,20 @@ class Calls(private val context: Context, private val core: AppCore, private val
         updateVideo()
     }
 
+    /** The texture a group call participant's picture is drawn on, while shown; null when it goes. */
+    fun setMemberView(member: Long, texture: SurfaceTexture?) = worker.execute {
+        val old = memberViews[member]
+        if (old?.first === texture) return@execute
+        if (texture != null) memberViews[member] = texture to Surface(texture) else memberViews.remove(member)
+        val release: () -> Unit = {
+            old?.second?.release()
+            old?.first?.release()
+        }
+        val receiver = memberReceivers[member]
+        if (receiver != null) receiver.setSurface(memberViews[member]?.second, release) else release()
+        updateVideo()
+    }
+
     fun hangUp() = worker.execute {
         stopRinging()
         val call = state.value ?: return@execute
@@ -200,15 +232,24 @@ class Calls(private val context: Context, private val core: AppCore, private val
         when (event) {
             is CoreEvent.CallRinging ->
                 ring(CallUi(event.call, event.contact, CallPhase.RingingHere, video = event.video))
-            // Group calls are voice only for now.
-            is CoreEvent.GroupCallRinging -> ring(CallUi(event.call, 0, CallPhase.RingingHere, group = event.group))
-            is CoreEvent.GroupCallChanged -> update(event.call) {
-                // Our group call is on once someone answers.
-                if (it.phase == CallPhase.Calling && event.members.isNotEmpty()) {
-                    it.copy(members = event.members, phase = CallPhase.Talking, answeredAt = System.currentTimeMillis())
-                } else {
-                    it.copy(members = event.members)
+            is CoreEvent.GroupCallRinging ->
+                ring(CallUi(event.call, 0, CallPhase.RingingHere, video = event.video, group = event.group))
+            is CoreEvent.GroupCallChanged -> {
+                update(event.call) {
+                    val present = event.members.map { m -> m.member }.toSet()
+                    val changed = it.copy(
+                        members = event.members,
+                        memberCameras = it.memberCameras.filterKeys { m -> m in present },
+                        memberFormats = it.memberFormats.filterKeys { m -> m in present },
+                    )
+                    // Our group call is on once someone answers.
+                    if (it.phase == CallPhase.Calling && event.members.isNotEmpty()) {
+                        changed.copy(phase = CallPhase.Talking, answeredAt = System.currentTimeMillis())
+                    } else {
+                        changed
+                    }
                 }
+                worker.execute(::updateVideo)
             }
             is CoreEvent.CallReached -> update(event.call) { it.copy(phase = CallPhase.RingingThere) }
             is CoreEvent.CallAccepted -> {
@@ -231,16 +272,21 @@ class Calls(private val context: Context, private val core: AppCore, private val
                 if (call.id.contentEquals(event.call)) engine?.push(event.from, event.seq.toUInt(), event.packet)
             }
             is CoreEvent.CallCamera -> update(event.call) {
-                it.copy(remoteCamera = event.state, remoteFormat = if (event.state == Camera.ON) it.remoteFormat else null)
+                if (it.group != null) {
+                    val formats = if (event.state == Camera.ON) it.memberFormats else it.memberFormats - event.from
+                    it.copy(memberCameras = it.memberCameras + (event.from to event.state), memberFormats = formats)
+                } else {
+                    it.copy(remoteCamera = event.state, remoteFormat = if (event.state == Camera.ON) it.remoteFormat else null)
+                }
             }
             is CoreEvent.CallVideo -> {
                 val call = state.value
-                val receiver = receiver
+                val receiver = if (call?.group != null) memberReceivers[event.from] else receiver
                 if (call != null && receiver != null && call.id.contentEquals(event.call)) {
                     receiver.push(
                         VideoFrame(
                             event.call,
-                            call.contact,
+                            event.from,
                             event.key,
                             event.rotation.toInt(),
                             event.width.toInt(),
@@ -301,18 +347,33 @@ class Calls(private val context: Context, private val core: AppCore, private val
             announced = camera
             sealed { core.device?.setCamera(call.id, camera) }?.let(::events)
         }
-        val show = call != null && call.phase == CallPhase.Talking && remoteSurface != null
+        val show = call != null && call.group == null && call.phase == CallPhase.Talking && remoteSurface != null
         if (show && receiver == null) {
-            val id = call.id
+            val (id, contact) = call.id to call.contact
             receiver = VideoReceiver(
                 onNeedKeyFrame = {
-                    worker.execute { sealed { core.device?.requestKeyFrame(id) }?.let(::events) }
+                    worker.execute { sealed { core.device?.requestKeyFrame(id, contact) }?.let(::events) }
                 },
                 onFormat = { format -> worker.execute { update(id) { it.copy(remoteFormat = format) } } },
             ).also { it.setSurface(remoteSurface) }
         } else if (!show && receiver != null) {
             receiver?.close()
             receiver = null
+        }
+        // A group call: a decoder for each participant whose picture is shown.
+        val groupCall = call?.takeIf { it.group != null && it.phase == CallPhase.Talking }
+        val shown = groupCall?.let { c -> memberViews.keys.filter { m -> c.members.any { it.member == m } }.toSet() }.orEmpty()
+        for (member in memberReceivers.keys - shown) memberReceivers.remove(member)?.close()
+        for (member in shown - memberReceivers.keys) {
+            val id = groupCall?.id ?: break
+            memberReceivers[member] = VideoReceiver(
+                onNeedKeyFrame = {
+                    worker.execute { sealed { core.device?.requestKeyFrame(id, member) }?.let(::events) }
+                },
+                onFormat = { format ->
+                    worker.execute { update(id) { it.copy(memberFormats = it.memberFormats + (member to format)) } }
+                },
+            ).also { it.setSurface(memberViews[member]?.second) }
         }
     }
 
@@ -344,6 +405,8 @@ class Calls(private val context: Context, private val core: AppCore, private val
         sender = null
         receiver?.close()
         receiver = null
+        memberReceivers.values.forEach { it.close() }
+        memberReceivers.clear()
         announced = null
         ticking?.cancel(false)
         ticking = null
