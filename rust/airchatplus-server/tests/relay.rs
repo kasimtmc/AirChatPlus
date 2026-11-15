@@ -67,6 +67,27 @@ async fn two_meet_and_frames_pass_unchanged() {
 }
 
 #[tokio::test]
+async fn the_last_frames_of_one_who_leaves_still_arrive() {
+    let address = start().await;
+    for round in 0..20u8 {
+        let invite = Invite::new(2, Purpose::Call, [round; 16]).unwrap();
+        let mut a = join(address, &invite).await;
+        let mut b = join(address, &invite).await;
+        assert_eq!(answer(&mut a).await, JoinAnswer::Ready);
+        assert_eq!(answer(&mut b).await, JoinAnswer::Ready);
+        // A sends its last frames and goes at once, as a hang up does.
+        for n in 0..5u8 {
+            send(&mut a, &[n; 100]).await;
+        }
+        a.close(None).await.unwrap();
+        for n in 0..5u8 {
+            assert_eq!(next(&mut b).await.unwrap(), vec![n; 100], "round {round}");
+        }
+        assert!(next(&mut b).await.is_none());
+    }
+}
+
+#[tokio::test]
 async fn strangers_and_one_too_many_are_refused() {
     let address = start().await;
     let invite = Invite::new(2, Purpose::Call, [2; 16]).unwrap();

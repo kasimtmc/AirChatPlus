@@ -103,4 +103,9 @@
     <string name="no_longer_available">Artık alınamaz</string>
     <string name="speaker">Hoparlör</string>
     <string name="earpiece">Ahize</string>
+    <string name="video_call">Görüntülü</string>
+    <string name="incoming_video_call">Gelen görüntülü arama</string>
+    <string name="camera_on">Kamerayı aç</string>
+    <string name="camera_off">Kamerayı kapat</string>
+    <string name="switch_camera">Kamerayı çevir</string>
 </resources>

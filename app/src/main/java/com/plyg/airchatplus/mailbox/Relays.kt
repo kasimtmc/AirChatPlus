@@ -42,8 +42,11 @@ class Relays(private val core: AppCore, private val url: String) {
         }
     }
 
-    /** A frame a call wants sent in its room, in order with the room's other frames. */
-    fun send(room: ByteArray, frame: ByteArray) = worker.execute {
+    /**
+     * A frame a call wants sent in its room, at once: the caller holds [AppCore.sealing], so frames
+     * leave in the order the core sealed them.
+     */
+    fun send(room: ByteArray, frame: ByteArray) {
         open[room.toHex()]?.send(frame.toByteString())
     }
 
@@ -68,23 +71,27 @@ class Relays(private val core: AppCore, private val url: String) {
             worker.execute {
                 val device = core.device ?: return@execute webSocket.cancel()
                 val frame = bytes.toByteArray()
-                val step = try {
-                    if (!ready) {
-                        // The relay's answer to the join: ready, or refused.
-                        if (!(frame.size == 2 && frame[0] == 0.toByte() && frame[1] == 0xa1.toByte())) {
-                            webSocket.close(1000, null)
-                            return@execute
+                // Sealed and sent under one lock, so the link's records leave in their order.
+                val step = synchronized(core.sealing) {
+                    val step = try {
+                        if (!ready) {
+                            // The relay's answer to the join: ready, or refused.
+                            if (!(frame.size == 2 && frame[0] == 0.toByte() && frame[1] == 0xa1.toByte())) {
+                                webSocket.close(1000, null)
+                                return@execute
+                            }
+                            ready = true
+                            device.relayReady(room)
+                        } else {
+                            device.relayFrame(room, frame)
                         }
-                        ready = true
-                        device.relayReady(room)
-                    } else {
-                        device.relayFrame(room, frame)
+                    } catch (_: Exception) {
+                        webSocket.close(1000, null)
+                        return@execute
                     }
-                } catch (_: Exception) {
-                    webSocket.close(1000, null)
-                    return@execute
+                    step.send.forEach { webSocket.send(it.toByteString()) }
+                    step
                 }
-                step.send.forEach { webSocket.send(it.toByteString()) }
                 if (step.done) webSocket.close(1000, null)
                 core.onEvents(step.events)
             }

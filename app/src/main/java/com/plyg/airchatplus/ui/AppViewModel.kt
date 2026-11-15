@@ -191,11 +191,19 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** Calls the open conversation's contact (the microphone permission is granted by then). */
-    fun call() {
+    /** Calls the open conversation's contact (the permissions are granted by then). */
+    fun call(video: Boolean) {
         val contact = ui.value.chat ?: return
-        core.calls.start(contact)
+        core.calls.start(contact, video)
     }
+
+    fun setCamera(on: Boolean) = core.calls.setCamera(on)
+
+    fun switchCamera() = core.calls.switchCamera()
+
+    fun setPreview(texture: android.graphics.SurfaceTexture?) = core.calls.setPreview(texture)
+
+    fun setRemoteView(texture: android.graphics.SurfaceTexture?) = core.calls.setRemoteView(texture)
 
     fun answer() = core.calls.answer()
 

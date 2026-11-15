@@ -51,6 +51,11 @@ class AppCore(private val context: Context) {
     private val dir = File(context.noBackupFilesDir, "core").apply { mkdirs() }.path
     private val mailbox = Mailbox(this, endpoint(BuildConfig.SERVER_URL, "mailbox"))
     private val relays = Relays(this, endpoint(BuildConfig.SERVER_URL, "relay"))
+    /**
+     * Held while the core seals a call's records and they are handed to the relay socket: a link
+     * session numbers its records, and the other end opens them only in that order.
+     */
+    val sealing = Any()
     val calls = Calls(context, this, relays)
     /** Uploads and downloads of files at the server (protocol §18), one after another. */
     private val transfers = Executors.newSingleThreadExecutor()

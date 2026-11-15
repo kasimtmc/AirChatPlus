@@ -104,4 +104,9 @@
     <string name="no_longer_available">No longer available</string>
     <string name="speaker">Speaker</string>
     <string name="earpiece">Earpiece</string>
+    <string name="video_call">Video</string>
+    <string name="incoming_video_call">Incoming video call</string>
+    <string name="camera_on">Camera on</string>
+    <string name="camera_off">Camera off</string>
+    <string name="switch_camera">Switch camera</string>
 </resources>

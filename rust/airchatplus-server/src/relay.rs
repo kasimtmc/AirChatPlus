@@ -171,7 +171,16 @@ async fn run(
     loop {
         tokio::select! {
             () = tokio::time::sleep_until(end) => return,
-            changed = state.changed() => if changed.is_err() || *state.borrow() == State::Closed { return },
+            changed = state.changed() => if changed.is_err() || *state.borrow() == State::Closed {
+                // What the one who left sent before it went still goes, in order: its last words
+                // (a call's end, a link's close) must not be lost to the room closing.
+                while let Ok(frame) = inbox.try_recv() {
+                    if socket.send(frame).await.is_err() {
+                        break;
+                    }
+                }
+                return;
+            },
             frame = inbox.recv() => match frame {
                 Some(frame) => if socket.send(frame).await.is_err() { return },
                 None => return,

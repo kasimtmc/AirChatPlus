@@ -51,6 +51,13 @@ import androidx.core.content.ContextCompat
 import com.plyg.airchatplus.call.CallPhase
 import com.plyg.airchatplus.call.CallUi
 import com.plyg.airchatplus.core.CallEndReason
+import com.plyg.airchatplus.core.Camera
+import com.plyg.airchat.video.VideoTextureView
+import android.graphics.SurfaceTexture
+import android.view.TextureView
+import androidx.compose.foundation.layout.Box
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.viewinterop.AndroidView
 import kotlinx.coroutines.delay
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -457,7 +464,8 @@ private fun ChatScreen(contact: ContactRecord, ui: UiState, model: AppViewModel)
         Row(verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = model::closeChat) { Text(stringResource(R.string.back)) }
             Text(contact.address, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-            CallButton(enabled = !ui.busy && !contact.blocked, onCall = model::call)
+            CallButton(enabled = !ui.busy && !contact.blocked, video = false, onCall = { model.call(false) })
+            CallButton(enabled = !ui.busy && !contact.blocked, video = true, onCall = { model.call(true) })
             TextButton(onClick = { model.setBlocked(contact.id, !contact.blocked) }, enabled = !ui.busy) {
                 Text(stringResource(if (contact.blocked) R.string.unblock else R.string.block))
             }
@@ -524,32 +532,109 @@ private fun ChatScreen(contact: ContactRecord, ui: UiState, model: AppViewModel)
     }
 }
 
-/** Asks for the microphone first, then calls. */
+/** The permissions a call needs: the microphone, and the camera for a video call. */
+private fun callPermissions(video: Boolean) =
+    if (video) arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA) else arrayOf(Manifest.permission.RECORD_AUDIO)
+
+private fun granted(context: android.content.Context, permission: String) =
+    ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+
+/** Asks for the microphone (and the camera for video) first, then calls. */
 @Composable
-private fun CallButton(enabled: Boolean, onCall: () -> Unit) {
+private fun CallButton(enabled: Boolean, video: Boolean, onCall: () -> Unit) {
     val context = LocalContext.current
     var refused by remember { mutableStateOf(false) }
-    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        refused = !granted
-        if (granted) onCall()
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
+        // A video call goes on without the camera; not without the microphone.
+        refused = results[Manifest.permission.RECORD_AUDIO] == false
+        if (!refused) onCall()
     }
     TextButton(
         onClick = {
-            val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
-                PackageManager.PERMISSION_GRANTED
-            if (granted) onCall() else ask.launch(Manifest.permission.RECORD_AUDIO)
+            val missing = callPermissions(video).filter { !granted(context, it) }
+            if (missing.isEmpty()) onCall() else ask.launch(missing.toTypedArray())
         },
         enabled = enabled,
-    ) { Text(stringResource(R.string.call)) }
+    ) { Text(stringResource(if (video) R.string.video_call else R.string.call)) }
     if (refused) Text(stringResource(R.string.call_needs_microphone), color = MaterialTheme.colorScheme.error)
+}
+
+/** A [VideoTextureView] in Compose; [onTexture] hears of its texture, and of its end (null). */
+@Composable
+private fun VideoView(content: VideoTextureView.Content?, onTexture: (SurfaceTexture?) -> Unit, modifier: Modifier) {
+    val callback by rememberUpdatedState(onTexture)
+    AndroidView(
+        factory = { context ->
+            VideoTextureView(context).apply {
+                surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                    override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) = callback(texture)
+
+                    override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, width: Int, height: Int) = Unit
+
+                    // Kept: whoever draws into it releases it once it stopped.
+                    override fun onSurfaceTextureDestroyed(texture: SurfaceTexture): Boolean {
+                        callback(null)
+                        return false
+                    }
+
+                    override fun onSurfaceTextureUpdated(texture: SurfaceTexture) = Unit
+                }
+            }
+        },
+        update = { it.content = content },
+        modifier = modifier,
+    )
 }
 
 @Composable
 private fun CallScreen(call: CallUi, contacts: List<ContactRecord>, model: AppViewModel) {
     val context = LocalContext.current
-    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) model.answer() else model.hangUp()
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
+        if (results[Manifest.permission.RECORD_AUDIO] == false) model.hangUp() else model.answer()
     }
+    val askCamera = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        if (ok) model.setCamera(true)
+    }
+    val videoShown = call.phase == CallPhase.Talking && (call.camera || call.remoteCamera == Camera.ON)
+    Box(Modifier.fillMaxSize()) {
+        if (call.phase == CallPhase.Talking && call.remoteCamera == Camera.ON) {
+            VideoView(
+                content = call.remoteFormat?.let { VideoTextureView.Content(it.width, it.height, it.rotation, fill = true) },
+                onTexture = model::setRemoteView,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+        if (call.camera && call.phase != CallPhase.Ended && call.phase != CallPhase.RingingHere) {
+            VideoView(
+                content = VideoTextureView.Content(9, 16, mirror = call.frontCamera),
+                onTexture = model::setPreview,
+                modifier = Modifier
+                    .safeDrawingPadding()
+                    .padding(16.dp)
+                    .size(width = 108.dp, height = 192.dp)
+                    .align(Alignment.TopEnd),
+            )
+        }
+        CallControls(call, contacts, model, videoShown, onAnswer = {
+            val missing = callPermissions(call.video).filter { !granted(context, it) }
+            if (missing.isEmpty()) model.answer() else ask.launch(missing.toTypedArray())
+        }, onCamera = {
+            if (call.camera) model.setCamera(false)
+            else if (granted(context, Manifest.permission.CAMERA)) model.setCamera(true)
+            else askCamera.launch(Manifest.permission.CAMERA)
+        })
+    }
+}
+
+@Composable
+private fun CallControls(
+    call: CallUi,
+    contacts: List<ContactRecord>,
+    model: AppViewModel,
+    videoShown: Boolean,
+    onAnswer: () -> Unit,
+    onCamera: () -> Unit,
+) {
     var now by remember { mutableStateOf(System.currentTimeMillis()) }
     LaunchedEffect(call.phase) {
         while (call.phase == CallPhase.Talking) {
@@ -563,14 +648,19 @@ private fun CallScreen(call: CallUi, contacts: List<ContactRecord>, model: AppVi
             .fillMaxSize()
             .safeDrawingPadding()
             .padding(32.dp),
-        verticalArrangement = Arrangement.spacedBy(24.dp, Alignment.CenterVertically),
+        // Over a picture the controls keep to the bottom.
+        verticalArrangement = if (videoShown) {
+            Arrangement.spacedBy(16.dp, Alignment.Bottom)
+        } else {
+            Arrangement.spacedBy(24.dp, Alignment.CenterVertically)
+        },
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text(address, style = MaterialTheme.typography.headlineSmall)
         val status = when (call.phase) {
             CallPhase.Calling -> stringResource(R.string.calling)
             CallPhase.RingingThere -> stringResource(R.string.ringing_there)
-            CallPhase.RingingHere -> stringResource(R.string.incoming_call)
+            CallPhase.RingingHere -> stringResource(if (call.video) R.string.incoming_video_call else R.string.incoming_call)
             CallPhase.Talking -> {
                 val seconds = ((now - (call.answeredAt ?: now)) / 1000).coerceAtLeast(0)
                 "%d:%02d".format(seconds / 60, seconds % 60)
@@ -588,17 +678,23 @@ private fun CallScreen(call: CallUi, contacts: List<ContactRecord>, model: AppVi
         Text(status, style = MaterialTheme.typography.titleMedium)
         Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
             if (call.phase == CallPhase.RingingHere) {
-                Button(onClick = {
-                    val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
-                        PackageManager.PERMISSION_GRANTED
-                    if (granted) model.answer() else ask.launch(Manifest.permission.RECORD_AUDIO)
-                }) { Text(stringResource(R.string.answer)) }
+                Button(onClick = onAnswer) { Text(stringResource(R.string.answer)) }
                 OutlinedButton(onClick = model::hangUp) { Text(stringResource(R.string.decline)) }
             } else if (call.phase != CallPhase.Ended) {
                 OutlinedButton(onClick = { model.setSpeaker(!call.speaker) }) {
                     Text(stringResource(if (call.speaker) R.string.earpiece else R.string.speaker))
                 }
                 Button(onClick = model::hangUp) { Text(stringResource(R.string.hang_up)) }
+            }
+        }
+        if (call.phase != CallPhase.Ended && call.phase != CallPhase.RingingHere) {
+            Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                OutlinedButton(onClick = onCamera) {
+                    Text(stringResource(if (call.camera) R.string.camera_off else R.string.camera_on))
+                }
+                if (call.camera) {
+                    OutlinedButton(onClick = model::switchCamera) { Text(stringResource(R.string.switch_camera)) }
+                }
             }
         }
     }
