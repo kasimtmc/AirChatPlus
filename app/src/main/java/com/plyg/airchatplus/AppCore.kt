@@ -6,6 +6,7 @@ import android.net.Network
 import com.plyg.airchatplus.account.HttpTransport
 import com.plyg.airchatplus.account.PinStore
 import com.plyg.airchatplus.call.Calls
+import com.plyg.airchatplus.call.Talks
 import com.plyg.airchatplus.core.CallLogRecord
 import com.plyg.airchatplus.core.ContactRecord
 import com.plyg.airchatplus.core.CoreDevice
@@ -14,6 +15,7 @@ import com.plyg.airchatplus.core.GroupMessageRecord
 import com.plyg.airchatplus.core.GroupRecord
 import com.plyg.airchatplus.core.MessageRecord
 import com.plyg.airchatplus.core.RequestRecord
+import com.plyg.airchatplus.core.TalkSettings
 import com.plyg.airchatplus.core.createDevice
 import com.plyg.airchatplus.core.deviceExists
 import com.plyg.airchatplus.core.unlockDevice
@@ -22,7 +24,9 @@ import com.plyg.airchatplus.mailbox.MailboxService
 import com.plyg.airchatplus.mailbox.Relays
 import java.io.File
 import java.net.URL
+import java.time.LocalTime
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -62,8 +66,11 @@ class AppCore(private val context: Context) {
      */
     val sealing = Any()
     val calls = Calls(context, this, relays)
+    val talks = Talks(context, this, relays)
 
     init {
+        // Hours set for push-to-talk begin and end while a conversation is open.
+        Executors.newSingleThreadScheduledExecutor().scheduleWithFixedDelay(::updateTalkListener, 1, 1, TimeUnit.MINUTES)
         // The network back (a call dropped, or the mailbox waits to reconnect): at once, not after
         // the pause.
         context.getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(
@@ -90,6 +97,29 @@ class AppCore(private val context: Context) {
     /** Whether the app is on screen; when it is not, new messages raise a notification. */
     @Volatile
     var visible = false
+        set(value) {
+            field = value
+            updateTalkListener()
+        }
+
+    /** The contact whose conversation is open, if one is. */
+    @Volatile
+    var openChat: Long? = null
+        set(value) {
+            field = value
+            updateTalkListener()
+        }
+
+    /**
+     * Tells the core whose push-to-talk plays now (protocol §17.3): the contact whose conversation is
+     * on screen, unless a call is on or the user turned push-to-talk off for the time.
+     */
+    fun updateTalkListener() {
+        val device = device ?: return
+        val on = runCatching { talkOn(device.talkSettings()) }.getOrDefault(false)
+        val listening = openChat.takeIf { visible && on && calls.states.value == null }
+        runCatching { device.setTalkListener(listening) }
+    }
 
     fun createPin(pin: String) {
         // Left by storage whose record is gone: unreadable, so start again.
@@ -106,6 +136,7 @@ class AppCore(private val context: Context) {
 
     fun lock() {
         calls.stop()
+        talks.stop()
         mailbox.stop()
         relays.stopAll()
         MailboxService.stop(context)
@@ -128,6 +159,7 @@ class AppCore(private val context: Context) {
 
     fun signOut() {
         calls.stop()
+        talks.stop()
         mailbox.stop()
         relays.stopAll()
         MailboxService.stop(context)
@@ -191,7 +223,7 @@ class AppCore(private val context: Context) {
         val logged = incoming.any {
             it is CoreEvent.CallRinging || it is CoreEvent.GroupCallRinging || it is CoreEvent.CallEnded
         }
-        val list = calls.take(incoming)
+        val list = calls.take(talks.take(incoming))
         if (logged && list.isEmpty()) refreshCallLog()
         if (list.any { it is CoreEvent.SessionEnded }) {
             // Signed in elsewhere: this device's account is over.
@@ -224,6 +256,7 @@ class AppCore(private val context: Context) {
     private fun opened(device: CoreDevice) {
         this.device = device
         refresh()
+        updateTalkListener()
     }
 
     private fun requireDevice() = device ?: throw IllegalStateException("locked")
@@ -232,5 +265,19 @@ class AppCore(private val context: Context) {
         /** An endpoint next to the account endpoint, over WebSocket: mailbox or relay. */
         fun endpoint(accountUrl: String, name: String): String =
             accountUrl.replace("/v1/account", "/v1/$name").replaceFirst("http", "ws")
+    }
+}
+
+/** Whether push-to-talk is on now under [settings]: not turned off for the time, and within its hours. */
+fun talkOn(settings: TalkSettings, now: LocalTime = LocalTime.now()): Boolean {
+    if (System.currentTimeMillis() < settings.offUntil) return false
+    val from = settings.fromMinute?.toInt() ?: return true
+    val to = settings.toMinute?.toInt() ?: return true
+    val minute = now.hour * 60 + now.minute
+    return when {
+        from == to -> true
+        from < to -> minute in from until to
+        // Across midnight.
+        else -> minute >= from || minute < to
     }
 }

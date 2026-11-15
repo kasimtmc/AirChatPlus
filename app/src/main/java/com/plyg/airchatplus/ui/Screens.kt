@@ -5,6 +5,7 @@ import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -23,9 +24,11 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -33,9 +36,12 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TimePicker
+import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -49,6 +55,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -63,6 +70,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import com.plyg.airchatplus.call.CallPhase
 import com.plyg.airchatplus.call.CallUi
+import com.plyg.airchatplus.call.TalkPhase
+import com.plyg.airchatplus.call.Talks
 import com.plyg.airchatplus.core.CallEndReason
 import com.plyg.airchatplus.core.CallKind
 import com.plyg.airchatplus.core.Camera
@@ -215,8 +224,10 @@ private fun HomeScreen(
     PrimaryTabRow(selectedTabIndex = tab) {
         Tab(selected = tab == 0, onClick = { onTab(0) }, text = { Text(stringResource(R.string.tab_chats)) })
         Tab(selected = tab == 1, onClick = { onTab(1) }, text = { Text(stringResource(R.string.tab_calls)) })
+        Tab(selected = tab == 2, onClick = { onTab(2) }, text = { Text(stringResource(R.string.tab_settings)) })
     }
     if (tab == 1) return CallLog(core, model)
+    if (tab == 2) return TalkSettingsPanel(model)
     OutlinedTextField(
         value = adding,
         onValueChange = { adding = it },
@@ -273,6 +284,92 @@ private fun HomeScreen(
         )
     }
     NewGroup(core.contacts.filter { !it.blocked }, ui, model)
+}
+
+/**
+ * When push-to-talk plays live (protocol §17.3): it can be turned off for a while or for good, and
+ * kept to some hours of the day. It holds for every conversation.
+ */
+@Composable
+private fun TalkSettingsPanel(model: AppViewModel) {
+    LaunchedEffect(Unit) { model.loadTalkSettings() }
+    val settings by model.talkSettings.collectAsStateWithLifecycle()
+    val current = settings ?: return
+    val context = LocalContext.current
+    Text(stringResource(R.string.push_to_talk), style = MaterialTheme.typography.titleMedium)
+    Text(stringResource(R.string.talk_settings_hint), style = MaterialTheme.typography.bodySmall)
+    val now = System.currentTimeMillis()
+    Text(
+        when {
+            current.offUntil == Long.MAX_VALUE -> stringResource(R.string.talk_off_for_good)
+            current.offUntil > now -> stringResource(
+                R.string.talk_off_until,
+                DateUtils.formatDateTime(
+                    context,
+                    current.offUntil,
+                    DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_SHOW_TIME or DateUtils.FORMAT_ABBREV_MONTH,
+                ),
+            )
+            else -> stringResource(R.string.talk_on_now)
+        },
+        style = MaterialTheme.typography.bodyLarge,
+    )
+    Text(stringResource(R.string.talk_turn_off_for), style = MaterialTheme.typography.titleSmall)
+    val hour = 3_600_000L
+    val choices = listOf(
+        R.string.talk_do_not_turn_off to 0L,
+        R.string.talk_1_hour to hour,
+        R.string.talk_6_hours to 6 * hour,
+        R.string.talk_1_day to 24 * hour,
+        R.string.talk_1_week to 7 * 24 * hour,
+        R.string.talk_for_good to Long.MAX_VALUE,
+    )
+    for (row in choices.chunked(3)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            for ((label, millis) in row) {
+                OutlinedButton(onClick = { model.setTalkOff(millis) }) { Text(stringResource(label)) }
+            }
+        }
+    }
+    val from = current.fromMinute?.toInt()
+    val to = current.toMinute?.toInt()
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(stringResource(R.string.talk_hours), modifier = Modifier.weight(1f))
+        Switch(
+            checked = from != null && to != null,
+            onCheckedChange = { on -> if (on) model.setTalkHours(9 * 60, 22 * 60) else model.setTalkHours(null, null) },
+        )
+    }
+    if (from != null && to != null) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            TimeButton(R.string.talk_from, from) { model.setTalkHours(it, to) }
+            TimeButton(R.string.talk_to, to) { model.setTalkHours(from, it) }
+        }
+    }
+}
+
+/** A time of day, as minutes, picked in a dialog. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun TimeButton(label: Int, minute: Int, onPick: (Int) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    OutlinedButton(onClick = { open = true }) {
+        Text(stringResource(label) + " " + "%02d:%02d".format(minute / 60, minute % 60))
+    }
+    if (open) {
+        val state = rememberTimePickerState(minute / 60, minute % 60, is24Hour = true)
+        AlertDialog(
+            onDismissRequest = { open = false },
+            confirmButton = {
+                TextButton(onClick = {
+                    open = false
+                    onPick(state.hour * 60 + state.minute)
+                }) { Text(stringResource(R.string.ok)) }
+            },
+            dismissButton = { TextButton(onClick = { open = false }) { Text(stringResource(R.string.cancel)) } },
+            text = { TimePicker(state) },
+        )
+    }
 }
 
 /** Calls placed, taken and missed, newest first; one opens its conversation. */
@@ -526,6 +623,8 @@ private fun GroupScreen(group: GroupRecord, contacts: List<ContactRecord>, ui: U
 private fun ChatScreen(contact: ContactRecord, ui: UiState, model: AppViewModel) {
     BackHandler(onBack = model::closeChat)
     var text by remember { mutableStateOf("") }
+    val talk by model.talk.collectAsStateWithLifecycle()
+    val playing by model.playing.collectAsStateWithLifecycle()
     val list = rememberLazyListState()
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let(model::sendFile)
@@ -568,14 +667,24 @@ private fun ChatScreen(contact: ContactRecord, ui: UiState, model: AppViewModel)
                     ) {
                         Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
                             val file = message.file
+                            // A file that came is whole once all of it is here (protocol §18).
+                            val whole = file != null && file.stored >= file.size
+                            val voice = file != null && file.mime.startsWith(Talks.VOICE_MIME)
                             if (file == null) {
                                 Text(message.text)
+                            } else if (voice) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text("🎤 " + stringResource(R.string.voice_message))
+                                    if (message.outgoing || whole) {
+                                        TextButton(onClick = { model.toggleVoice(message.id) }) {
+                                            Text(stringResource(if (playing == message.id) R.string.stop else R.string.play))
+                                        }
+                                    }
+                                }
                             } else {
                                 Text(file.name)
                                 Text(stringResource(R.string.file_size, file.size.toLong() / 1024 + 1), style = MaterialTheme.typography.labelSmall)
                             }
-                            // A file that came is whole once all of it is here (protocol §18).
-                            val whole = file != null && file.stored >= file.size
                             val status = when {
                                 message.failed && !message.outgoing -> R.string.no_longer_available
                                 message.failed -> R.string.not_sent
@@ -585,7 +694,7 @@ private fun ChatScreen(contact: ContactRecord, ui: UiState, model: AppViewModel)
                                 else -> R.string.sending
                             }
                             status?.let { Text(stringResource(it), style = MaterialTheme.typography.labelSmall) }
-                            if (file != null && !message.outgoing && whole) {
+                            if (file != null && !message.outgoing && whole && !voice) {
                                 TextButton(onClick = {
                                     saving = message.id
                                     save.launch(file.name)
@@ -597,6 +706,18 @@ private fun ChatScreen(contact: ContactRecord, ui: UiState, model: AppViewModel)
             }
         }
         Status(ui)
+        talk?.takeIf { it.contact == contact.id }?.let { current ->
+            Text(
+                when (current.phase) {
+                    TalkPhase.Connecting -> stringResource(R.string.talk_connecting)
+                    TalkPhase.Live -> stringResource(R.string.talk_live)
+                    TalkPhase.Recording -> stringResource(R.string.talk_recording)
+                    null -> stringResource(R.string.talk_heard, contact.address)
+                },
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary,
+            )
+        }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             TextButton(onClick = { pick.launch(arrayOf("*/*")) }, enabled = !ui.busy && !contact.blocked) {
                 Text(stringResource(R.string.attach))
@@ -607,14 +728,46 @@ private fun ChatScreen(contact: ContactRecord, ui: UiState, model: AppViewModel)
                 placeholder = { Text(stringResource(R.string.message)) },
                 modifier = Modifier.weight(1f),
             )
-            Button(
-                onClick = {
-                    model.send(text)
-                    text = ""
-                },
-                enabled = !ui.busy && !contact.blocked && text.isNotBlank(),
-            ) { Text(stringResource(R.string.send)) }
+            if (text.isBlank()) {
+                TalkButton(enabled = !contact.blocked, held = talk?.talking == true, onPress = model::pressTalk, onRelease = model::releaseTalk)
+            } else {
+                Button(
+                    onClick = {
+                        model.send(text)
+                        text = ""
+                    },
+                    enabled = !ui.busy && !contact.blocked,
+                ) { Text(stringResource(R.string.send)) }
+            }
         }
+    }
+}
+
+/** Held, it talks (protocol §17.3); the microphone is asked for first. */
+@Composable
+private fun TalkButton(enabled: Boolean, held: Boolean, onPress: () -> Unit, onRelease: () -> Unit) {
+    val context = LocalContext.current
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
+    val press by rememberUpdatedState(onPress)
+    val release by rememberUpdatedState(onRelease)
+    Surface(
+        shape = MaterialTheme.shapes.large,
+        color = if (held) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondaryContainer,
+        contentColor = if (held) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSecondaryContainer,
+        modifier = Modifier.pointerInput(enabled) {
+            if (!enabled) return@pointerInput
+            detectTapGestures(onPress = {
+                if (!granted(context, Manifest.permission.RECORD_AUDIO)) {
+                    ask.launch(Manifest.permission.RECORD_AUDIO)
+                    return@detectTapGestures
+                }
+                press()
+                tryAwaitRelease()
+                release()
+            })
+        },
+    ) {
+        Text(stringResource(R.string.hold_to_talk), modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp))
     }
 }
 

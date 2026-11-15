@@ -462,7 +462,7 @@ class Calls(private val context: Context, private val core: AppCore, private val
 }
 
 /** airchat-media's jitter buffer, through the core's FFI. */
-private class CoreJitter(target: UInt, max: UInt) : Jitter {
+internal class CoreJitter(target: UInt, max: UInt) : Jitter {
     private val buffer = JitterBuffer(target, max)
 
     override fun push(seq: UInt, packet: ByteArray) = buffer.push(seq, packet)

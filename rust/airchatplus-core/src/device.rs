@@ -280,6 +280,7 @@ const MIGRATIONS: &[Migration] = &[
              declined INTEGER NOT NULL DEFAULT 0
          );",
     ),
+    Migration::sql("CREATE TABLE settings (key TEXT PRIMARY KEY, value INTEGER NOT NULL);"),
 ];
 
 /// Every table that belongs to the signed-in account; signing out empties them.
@@ -405,6 +406,8 @@ pub struct Device {
     /// The group call this device is in or that rings here (§17.2), and whether it is a video call.
     pub(crate) group_call: Option<crate::group_calls::GroupCallRoom>,
     pub(crate) group_call_video: bool,
+    /// The contact whose push-to-talk plays now (§17.3), if any: the platform says.
+    pub(crate) talk_listener: Option<crate::mailbox::ContactId>,
 }
 
 impl Device {
@@ -451,6 +454,7 @@ impl Device {
             call_frames: Vec::new(),
             group_call: None,
             group_call_video: false,
+            talk_listener: None,
         }
     }
 

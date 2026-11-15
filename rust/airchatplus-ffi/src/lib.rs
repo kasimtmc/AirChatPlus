@@ -22,6 +22,7 @@ use airchatplus_core::{
     device::{self, Device, DeviceError},
     groups,
     mailbox::{self, Event},
+    talks,
 };
 use zeroize::Zeroizing;
 
@@ -271,6 +272,20 @@ pub enum CoreEvent {
     CallMissed {
         contact: i64,
     },
+    /// The contact talks to us, and we listen: play its audio until the talk ends.
+    TalkStarted {
+        talk: Vec<u8>,
+        contact: i64,
+    },
+    /// A talk ended: ours (turned down, *busy*, lost, or let go of), or the contact's.
+    TalkEnded {
+        talk: Vec<u8>,
+        reason: CallEndReason,
+    },
+    /// Our talk is heard live: the contact's device joined its room.
+    TalkLive {
+        talk: Vec<u8>,
+    },
     /// A member calls the group: ring.
     GroupCallRinging {
         group: i64,
@@ -322,6 +337,7 @@ impl CoreEvent {
         Some(match event {
             Event::Call(event) => return Self::call(event),
             Event::CallMissed { contact } => Self::CallMissed { contact },
+            Event::TalkLive { talk } => Self::TalkLive { talk: talk.to_vec() },
             Event::GroupCallRinging { group, call, video } => Self::GroupCallRinging {
                 group,
                 call: call.to_vec(),
@@ -363,15 +379,15 @@ impl CoreEvent {
             MediaEvent::CallAccepted { id } => Self::CallAccepted { call: id.to_vec() },
             MediaEvent::CallEnded { id, reason } => Self::CallEnded {
                 call: id.to_vec(),
-                reason: match reason {
-                    EndReason::HungUp => CallEndReason::HungUp,
-                    EndReason::Declined => CallEndReason::Declined,
-                    EndReason::Busy => CallEndReason::Busy,
-                    EndReason::NotAllowed => CallEndReason::NotAllowed,
-                    EndReason::NoAnswer => CallEndReason::NoAnswer,
-                    EndReason::Lost => CallEndReason::Lost,
-                    EndReason::Interrupted => CallEndReason::Interrupted,
-                },
+                reason: end_reason(reason),
+            },
+            MediaEvent::TalkStarted { id, contact } => Self::TalkStarted {
+                talk: id.to_vec(),
+                contact,
+            },
+            MediaEvent::TalkEnded { id, reason } => Self::TalkEnded {
+                talk: id.to_vec(),
+                reason: end_reason(reason),
             },
             MediaEvent::Audio {
                 stream,
@@ -414,6 +430,28 @@ impl CoreEvent {
             _ => return None,
         })
     }
+}
+
+fn end_reason(reason: EndReason) -> CallEndReason {
+    match reason {
+        EndReason::HungUp => CallEndReason::HungUp,
+        EndReason::Declined => CallEndReason::Declined,
+        EndReason::Busy => CallEndReason::Busy,
+        EndReason::NotAllowed => CallEndReason::NotAllowed,
+        EndReason::NoAnswer => CallEndReason::NoAnswer,
+        EndReason::Lost => CallEndReason::Lost,
+        EndReason::Interrupted => CallEndReason::Interrupted,
+    }
+}
+
+/// When this device's user takes push-to-talk (§17.3).
+#[derive(uniffi::Record)]
+pub struct TalkSettings {
+    /// Off until then (milliseconds since the epoch); 0 if not turned off, `i64::MAX` for good.
+    pub off_until: i64,
+    /// On only between these minutes of the local day; both or neither.
+    pub from_minute: Option<u16>,
+    pub to_minute: Option<u16>,
 }
 
 /// A frame for a relay room.
@@ -812,6 +850,39 @@ impl CoreDevice {
     /// Calls a contact; returns the call's id. Then open the rooms of `relays()`.
     pub fn start_call(&self, transport: Arc<dyn Transport>, contact: i64, video: bool) -> Result<Vec<u8>, CoreError> {
         Ok(self.lock().start_call(&Carrier(transport), contact, video)?.to_vec())
+    }
+
+    /// Talks to a contact (push-to-talk); returns the talk's id. Then `call_audio` with it for each
+    /// packet, and `end_talk`.
+    pub fn start_talk(&self, transport: Arc<dyn Transport>, contact: i64) -> Result<Vec<u8>, CoreError> {
+        Ok(self.lock().start_talk(&Carrier(transport), contact)?.to_vec())
+    }
+
+    pub fn end_talk(&self, talk: Vec<u8>) -> Result<CallStep, CoreError> {
+        Ok(self.lock().end_talk(stream(&talk)?).into())
+    }
+
+    /// The contact whose talks play now: the one whose conversation is on screen, while the user
+    /// takes push-to-talk; none otherwise.
+    pub fn set_talk_listener(&self, contact: Option<i64>) {
+        self.lock().set_talk_listener(contact);
+    }
+
+    pub fn talk_settings(&self) -> Result<TalkSettings, CoreError> {
+        let settings = self.lock().talk_settings()?;
+        Ok(TalkSettings {
+            off_until: settings.off_until,
+            from_minute: settings.hours.map(|(from, _)| from),
+            to_minute: settings.hours.map(|(_, to)| to),
+        })
+    }
+
+    pub fn set_talk_settings(&self, settings: TalkSettings) -> Result<(), CoreError> {
+        let hours = settings.from_minute.zip(settings.to_minute);
+        Ok(self.lock().set_talk_settings(talks::TalkSettings {
+            off_until: settings.off_until,
+            hours,
+        })?)
     }
 
     /// Calls a group; returns the call's id. Then open the rooms of `relays()`.

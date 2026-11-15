@@ -41,25 +41,27 @@ pub struct CallStep {
     pub events: Vec<Event>,
 }
 
-/// The room of one call.
+/// The room of one call, or of a talk (§17.3).
 pub(crate) struct CallRoom {
-    contact: ContactId,
-    id: StreamId,
-    token: Zeroizing<[u8; TOKEN_LEN]>,
-    opener: bool,
-    created_at: i64,
-    link: Link,
+    pub(crate) contact: ContactId,
+    pub(crate) id: StreamId,
+    pub(crate) token: Zeroizing<[u8; TOKEN_LEN]>,
+    pub(crate) opener: bool,
+    pub(crate) created_at: i64,
+    pub(crate) link: Link,
     /// The call's records for the contact until the link is up.
-    pending: Vec<ChatMessage>,
+    pub(crate) pending: Vec<ChatMessage>,
     /// When the room's connection dropped mid-call: until the link is up again, both join the
     /// room again; audio and video are dropped meanwhile.
-    lost_at: Option<i64>,
+    pub(crate) lost_at: Option<i64>,
+    /// A talk's room: it rings nothing, misses nothing, and is not joined again.
+    pub(crate) talk: bool,
 }
 
 /// A link's next state, and the record a frame carried once it is open.
 type Advanced = (Link, Option<Zeroizing<Vec<u8>>>);
 
-enum Link {
+pub(crate) enum Link {
     /// Not in the room yet.
     Idle,
     Initiated(Initiator),
@@ -96,6 +98,7 @@ impl Device {
                 link: Link::Idle,
                 pending: Vec::new(),
                 lost_at: None,
+                talk: false,
             },
         );
         self.log_call(&id, Some(contact), None, true, video);
@@ -208,6 +211,7 @@ impl Device {
             .iter()
             .filter(|(_, call)| {
                 !call.opener
+                    && !call.talk
                     && call.lost_at.is_none()
                     && !matches!(call.link, Link::Open(_))
                     && now - call.created_at > MISSED_MS
@@ -221,6 +225,17 @@ impl Device {
                 step.events.push(Event::CallMissed { contact: call.contact });
             }
         }
+        // A talk's room that never got going goes quietly.
+        let stale: Vec<RoomId> = self
+            .calls
+            .iter()
+            .filter(|(_, call)| call.talk && !matches!(call.link, Link::Open(_)) && now - call.created_at > MISSED_MS)
+            .map(|(room, _)| *room)
+            .collect();
+        for room in stale {
+            self.calls.remove(&room);
+            step.close.push(room);
+        }
         let mut events = std::mem::take(&mut self.call_events);
         events.append(&mut step.events);
         step.events = events;
@@ -233,12 +248,14 @@ impl Device {
     /// An invite to a call, from a contact's mail: its room is joined at once, unless a call is on.
     pub(crate) fn take_call_invite(&mut self, contact: ContactId, invite: &Invite) -> Vec<Event> {
         if invite.size != 2
-            || !self.calls.is_empty()
+            || self.calls.values().any(|c| !c.talk)
             || self.group_call.is_some()
             || self.media.call_contact(invite.reference).is_some()
         {
             return Vec::new();
         }
+        // A call ends talks with the contact: their room goes, so the call's records find theirs.
+        self.calls.retain(|_, c| !(c.talk && c.contact == contact));
         self.calls.insert(
             invite.room,
             CallRoom {
@@ -250,6 +267,7 @@ impl Device {
                 link: Link::Idle,
                 pending: Vec::new(),
                 lost_at: None,
+                talk: false,
             },
         );
         vec![Event::RelayWanted]
@@ -323,6 +341,9 @@ impl Device {
         call.link = link;
         if now_open {
             call.lost_at = None;
+            if call.talk && call.opener {
+                step.events.push(Event::TalkLive { talk: call.id });
+            }
             // The call goes on over the link, and what waited for it goes first.
             let pending = std::mem::take(&mut call.pending);
             if let Link::Open(session) = &mut call.link {
@@ -338,9 +359,10 @@ impl Device {
         let Ok(Some(message)) = ChatMessage::decode(&payload) else {
             return Ok(step);
         };
+        let blocked = self.contact_blocked(contact)?;
         let allowed = Allowed {
-            calls: !self.contact_blocked(contact)?,
-            instant_voice: false,
+            calls: !blocked,
+            instant_voice: !blocked && self.talk_listener == Some(contact),
         };
         let effects = self.media.receive(contact, message, allowed);
         let out = self.apply(effects);
@@ -365,6 +387,18 @@ impl Device {
         let Some(call) = self.calls.get_mut(room) else {
             return;
         };
+        if call.talk {
+            // A talk is not taken back to its room: it ends as lost, or never began.
+            let (contact, open) = (call.contact, matches!(call.link, Link::Open(_)));
+            self.calls.remove(room);
+            if open {
+                let effects = self.media.unlinked(contact);
+                let step = self.apply(effects);
+                self.call_frames.extend(step.send);
+                self.call_events.extend(step.events);
+            }
+            return;
+        }
         if matches!(call.link, Link::Open(_)) || call.lost_at.is_some() {
             call.lost_at.get_or_insert(now_ms());
             call.link = Link::Idle;
@@ -420,7 +454,17 @@ impl Device {
                 step.send.extend(self.seal_for_room(message));
                 continue;
             }
-            let Some((room, call)) = self.calls.iter_mut().find(|(_, call)| call.contact == contact) else {
+            // A talk's records go to its own room: one to the contact may still be closing.
+            let stream = match &message {
+                ChatMessage::TalkStart { id } | ChatMessage::TalkEnd { id, .. } => Some(*id),
+                ChatMessage::Audio { stream, .. } => Some(*stream),
+                _ => None,
+            };
+            let Some((room, call)) = self
+                .calls
+                .iter_mut()
+                .find(|(_, call)| call.contact == contact && stream.is_none_or(|s| s == call.id))
+            else {
                 continue;
             };
             match &mut call.link {
@@ -432,6 +476,10 @@ impl Device {
                 // Reconnecting: what is said meanwhile is not heard later.
                 _ if call.lost_at.is_some()
                     && matches!(message, ChatMessage::Audio { .. } | ChatMessage::Video { .. }) => {}
+                // A talk's first seconds wait for the link; beyond them, live makes no sense.
+                _ if call.talk
+                    && matches!(message, ChatMessage::Audio { .. })
+                    && call.pending.len() >= crate::talks::MAX_PENDING => {}
                 _ => call.pending.push(message),
             }
         }
@@ -484,7 +532,8 @@ impl Device {
                 }
                 _ => {}
             }
-            if let MediaEvent::CallEnded { id, .. } = &action
+            // A call or a talk that ended: its room goes.
+            if let MediaEvent::CallEnded { id, .. } | MediaEvent::TalkEnded { id, .. } = &action
                 && let Some(room) = self
                     .calls
                     .iter()
@@ -504,7 +553,7 @@ impl Device {
         step
     }
 
-    fn contact_blocked(&self, contact: ContactId) -> Result<bool, DeviceError> {
+    pub(crate) fn contact_blocked(&self, contact: ContactId) -> Result<bool, DeviceError> {
         use rusqlite::OptionalExtension;
         self.db
             .query_row("SELECT blocked FROM contacts WHERE id = ?1", [contact], |row| {
@@ -527,7 +576,7 @@ fn done() -> RelayStep {
     }
 }
 
-fn media_error(error: MediaError) -> DeviceError {
+pub(crate) fn media_error(error: MediaError) -> DeviceError {
     match error {
         MediaError::Busy | MediaError::FloorTaken => DeviceError::Busy,
         MediaError::NoSuchStream => DeviceError::NoSuch,
@@ -732,6 +781,98 @@ mod tests {
             }]
         );
         assert!(ayla.relays().unwrap().is_empty());
+    }
+
+    fn talk_events(events: &[Event]) -> Vec<MediaEvent> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Call(event @ (MediaEvent::TalkStarted { .. } | MediaEvent::TalkEnded { .. })) => {
+                    Some(event.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_talk_plays_live_while_the_contact_listens() {
+        let server = Server::new();
+        let ((_a, mut ayla), (_b, mut berk), to_berk, to_ayla) = pair(&server);
+        berk.set_talk_listener(Some(to_ayla));
+        let id = ayla.start_talk(&server, to_berk).unwrap();
+        assert!(connect(&server, &mut berk).contains(&Event::RelayWanted));
+        let mut room = Room::open(&mut ayla, &mut berk);
+        assert!(room.events_a.contains(&Event::TalkLive { talk: id }));
+        assert_eq!(
+            talk_events(&room.events_b),
+            [MediaEvent::TalkStarted { id, contact: to_ayla }]
+        );
+        let step = ayla.call_audio(id, &[0x5a; 80]);
+        room.sent_by_a(step, &mut ayla, &mut berk);
+        assert!(
+            room.events_b
+                .iter()
+                .any(|e| matches!(e, Event::Call(MediaEvent::Audio { stream, .. }) if *stream == id))
+        );
+        let step = ayla.end_talk(id);
+        assert_eq!(step.close, [room.id]);
+        room.sent_by_a(step, &mut ayla, &mut berk);
+        assert!(talk_events(&room.events_b).contains(&MediaEvent::TalkEnded {
+            id,
+            reason: EndReason::HungUp
+        }));
+        // Both rooms are gone; a talk is no call, and leaves none in the log.
+        assert!(ayla.relays().unwrap().is_empty() && berk.relays().unwrap().is_empty());
+        assert!(ayla.call_log().unwrap().is_empty() && berk.call_log().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_talk_the_contact_does_not_listen_to_is_turned_down_and_misses_nothing() {
+        let server = Server::new();
+        let ((_a, mut ayla), (_b, mut berk), to_berk, _) = pair(&server);
+        let id = ayla.start_talk(&server, to_berk).unwrap();
+        connect(&server, &mut berk);
+        let room = Room::open(&mut ayla, &mut berk);
+        // Berk's conversation with Ayla is not on screen: not allowed, and Ayla's room goes.
+        assert!(talk_events(&room.events_a).contains(&MediaEvent::TalkEnded {
+            id,
+            reason: EndReason::NotAllowed
+        }));
+        assert!(ayla.relays().unwrap().is_empty());
+        // Berk's room is left when Ayla's side closes; then nothing is missed.
+        berk.relay_closed(&room.id);
+        let step = berk.call_tick_at(now_ms() + 61_000);
+        assert!(!step.events.iter().any(|e| matches!(e, Event::CallMissed { .. })));
+        assert!(berk.relays().unwrap().is_empty() && berk.call_log().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_talk_nobody_joins_goes_quietly() {
+        let server = Server::new();
+        let ((_a, mut ayla), (_b, mut berk), to_berk, _) = pair(&server);
+        let id = ayla.start_talk(&server, to_berk).unwrap();
+        ayla.end_talk(id);
+        assert!(ayla.relays().unwrap().is_empty());
+        // Berk's device comes back later: the room never gets ready, and goes without a trace.
+        assert!(connect(&server, &mut berk).contains(&Event::RelayWanted));
+        let step = berk.call_tick_at(now_ms() + 61_000);
+        assert_eq!(step.close.len(), 1);
+        assert!(!step.events.iter().any(|e| matches!(e, Event::CallMissed { .. })));
+        assert!(berk.relays().unwrap().is_empty() && berk.call_log().unwrap().is_empty());
+    }
+
+    #[test]
+    fn talk_settings_are_kept() {
+        let server = Server::new();
+        let ((_a, ayla), _, _, _) = pair(&server);
+        assert_eq!(ayla.talk_settings().unwrap(), crate::talks::TalkSettings::default());
+        let settings = crate::talks::TalkSettings {
+            off_until: i64::MAX,
+            hours: Some((22 * 60, 7 * 60)),
+        };
+        ayla.set_talk_settings(settings).unwrap();
+        assert_eq!(ayla.talk_settings().unwrap(), settings);
     }
 
     #[test]

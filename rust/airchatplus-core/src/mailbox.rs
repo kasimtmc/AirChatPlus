@@ -74,6 +74,10 @@ pub enum Event {
     CallMissed {
         contact: ContactId,
     },
+    /// Our talk is heard live (§17.3): the contact's device joined its room.
+    TalkLive {
+        talk: [u8; 16],
+    },
     /// A member calls a group (§17.2): ring.
     GroupCallRinging {
         group: GroupRow,
@@ -761,6 +765,9 @@ impl Device {
             }
             ChatMessage::RelayInvite(invite) if invite.purpose == airchat_protocol::relay::Purpose::Call => {
                 events.extend(self.take_call_invite(row.id, &invite));
+            }
+            ChatMessage::RelayInvite(invite) if invite.purpose == airchat_protocol::relay::Purpose::Talk => {
+                events.extend(self.take_talk_invite(row.id, &invite));
             }
             // Files no longer go over a relay (§15.1).
             ChatMessage::RelayInvite(_) => {}
