@@ -181,9 +181,22 @@ Stage 3, in progress:
   `airchat-media` (a submodule pinned to a tag, Rust and Android). An invite that never rings
   shows as a missed call.
 
-Verified in tests and on the emulator against the dev server and host peers. Not yet:
-- in groups: members on other servers;
-- in calls: video, group calls, ringing while the app is in the background.
+- **Video calls (§8.6), group calls (§17.2):** one relay room per group call, which the server fans
+  out; frames sealed under a key from the group's epoch key, with a fresh origin at each join. Up to
+  four cameras in a group call. Calls ring in the background, full screen over the lock screen.
+- **Dropped calls (§15.2, §17.1, §17.2):** the server drops a member silent for 15 s; both ends join
+  the same room again for up to a minute, then the call ends as lost.
+- **Call log:** outgoing, incoming and missed calls, kept on the device only.
+- **Push-to-talk (§17.3):** a room of its own; heard live while the contact's conversation is open
+  and its user takes push-to-talk (settings: off for a while, or outside chosen hours), else a voice
+  message, which goes at the hearer 15 minutes after it was first played.
+
+Verified in tests, on the emulator and on two phones against the dev server and host peers. Not yet:
+members on other servers (stage 4).
+
+**Toward a real server:** the server gets and renews its own certificate from Let's Encrypt
+(TLS-ALPN-01 on port 443, `--acme`), and runs as a locked-down systemd service
+(`deploy/airchatplus-server.service`); [deploy.md](deploy.md) says how to set one up.
 
 `airchat-protocol` and `airchat-media` are submodules under `external/`, each pinned to a tag. A
 `[patch]` points every user of the protocol (the storage and media crates included) at the one

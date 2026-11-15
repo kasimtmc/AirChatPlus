@@ -15,6 +15,11 @@ airchat-protocol.workspace = true
 thiserror.workspace = true
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "ws"] }
 axum-server = { version = "0.9.2", features = ["tls-rustls"] }
+# Certificates from Let's Encrypt (or another ACME CA), fetched and renewed by the server itself
+# over TLS-ALPN-01 on its own port: no other daemon, no plain HTTP.
+rustls-acme = { version = "0.15.4", default-features = false, features = ["aws-lc-rs", "tls12", "webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+futures-util = { version = "0.3", default-features = false }
 tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
 # Plain SQLite: the server holds nothing secret in clear (docs/architecture.md §3).
 rusqlite = { version = "0.42.0", features = ["bundled"] }

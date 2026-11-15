@@ -29,6 +29,9 @@ exceptions = [
     # SQLCipher's sources: SQLite's public-domain blessing, and libtomcrypt (WTFPL), which ships in
     # the crate but is not built here (SQLCipher uses the vendored OpenSSL). Both GPL-compatible.
     { allow = ["blessing", "WTFPL"], crate = "sqlcipher-src" },
+    # Mozilla's root certificates, as data: the server reaches the ACME CA (Let's Encrypt) with them.
+    # A permissive data licence, GPL-compatible.
+    { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" },
 ]
 
 [bans]

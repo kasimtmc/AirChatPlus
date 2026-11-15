@@ -1,0 +1,52 @@
+# The AirChat+ server as a systemd service: docs/deploy.md says how to set it up.
+#
+# It runs as a user of its own made at start (DynamicUser), may bind port 443 and nothing more, and
+# sees the file system read-only but for its state directory /var/lib/airchatplus (the database
+# and the ACME cache). Its domain and the contact address for Let's Encrypt come from
+# /etc/airchatplus.env:
+#
+#   AIRCHATPLUS_DOMAIN=chat.example.org
+#   AIRCHATPLUS_CONTACT=admin@example.org
+
+[Unit]
+Description=AirChat+ server
+Documentation=https://github.com/kasimtmc/airchat-plus/blob/main/docs/deploy.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=/etc/airchatplus.env
+ExecStart=/usr/local/bin/airchatplus-server --server ${AIRCHATPLUS_DOMAIN} --acme ${AIRCHATPLUS_CONTACT} --acme-cache /var/lib/airchatplus/acme --db /var/lib/airchatplus/airchatplus.db
+Restart=on-failure
+RestartSec=5s
+
+DynamicUser=yes
+StateDirectory=airchatplus
+StateDirectoryMode=0700
+UMask=0077
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
