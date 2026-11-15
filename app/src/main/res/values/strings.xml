@@ -144,4 +144,5 @@
     <string name="talk_from">From</string>
     <string name="talk_to">Until</string>
     <string name="ok">OK</string>
+    <string name="voice_expired">Expired</string>
 </resources>

@@ -69,8 +69,12 @@ class AppCore(private val context: Context) {
     val talks = Talks(context, this, relays)
 
     init {
-        // Hours set for push-to-talk begin and end while a conversation is open.
-        Executors.newSingleThreadScheduledExecutor().scheduleWithFixedDelay(::updateTalkListener, 1, 1, TimeUnit.MINUTES)
+        // Hours set for push-to-talk begin and end while a conversation is open, and talks' voice
+        // messages expire.
+        Executors.newSingleThreadScheduledExecutor().scheduleWithFixedDelay({
+            updateTalkListener()
+            expireVoice()
+        }, 1, 1, TimeUnit.MINUTES)
         // The network back (a call dropped, or the mailbox waits to reconnect): at once, not after
         // the pause.
         context.getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(
@@ -257,6 +261,13 @@ class AppCore(private val context: Context) {
         this.device = device
         refresh()
         updateTalkListener()
+        expireVoice()
+    }
+
+    /** Deletes talks' voice messages played a quarter of an hour ago (protocol §17.3). */
+    private fun expireVoice() {
+        val device = device ?: return
+        if (runCatching { device.expireVoice() }.getOrDefault(false)) refresh()
     }
 
     private fun requireDevice() = device ?: throw IllegalStateException("locked")

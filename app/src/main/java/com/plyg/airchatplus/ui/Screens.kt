@@ -675,7 +675,9 @@ private fun ChatScreen(contact: ContactRecord, ui: UiState, model: AppViewModel)
                             } else if (voice) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Text("🎤 " + stringResource(R.string.voice_message))
-                                    if (message.outgoing || whole) {
+                                    if (message.expired) {
+                                        Text(" · " + stringResource(R.string.voice_expired), style = MaterialTheme.typography.labelSmall)
+                                    } else if (message.outgoing || whole) {
                                         TextButton(onClick = { model.toggleVoice(message.id) }) {
                                             Text(stringResource(if (playing == message.id) R.string.stop else R.string.play))
                                         }

@@ -281,6 +281,10 @@ const MIGRATIONS: &[Migration] = &[
          );",
     ),
     Migration::sql("CREATE TABLE settings (key TEXT PRIMARY KEY, value INTEGER NOT NULL);"),
+    Migration::sql(
+        "ALTER TABLE messages ADD COLUMN played_at INTEGER;
+         ALTER TABLE messages ADD COLUMN expired INTEGER NOT NULL DEFAULT 0;",
+    ),
 ];
 
 /// Every table that belongs to the signed-in account; signing out empties them.

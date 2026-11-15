@@ -17,11 +17,15 @@ use crate::{
     account::Transport,
     calls::{CallRoom, CallStep, Link, media_error},
     device::{Device, DeviceError, now_ms},
-    mailbox::{ContactId, Event},
+    mailbox::{ContactId, Event, MessageRow},
 };
 
 /// Audio records a talk holds while its link is not up: 5 s of it (§17.3).
 pub(crate) const MAX_PENDING: usize = 250;
+/// The type of a talk's voice message (§17.3): the hearer's copy goes a while after it was played.
+pub const TALK_VOICE_MIME: &str = "audio/ogg;talk=1";
+/// How long the hearer keeps a talk's voice message once it was first played.
+const PLAYED_KEEP_MS: i64 = 15 * 60 * 1000;
 
 /// When this device's user takes push-to-talk (§17.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -99,6 +103,41 @@ impl Device {
             },
         );
         vec![Event::RelayWanted]
+    }
+
+    /// The user played a voice message: if it is a talk's that came, its content goes 15 minutes
+    /// from the first time (§17.3).
+    pub fn voice_played(&self, message: MessageRow) -> Result<(), DeviceError> {
+        self.db.execute(
+            "UPDATE messages SET played_at = ?2
+             WHERE id = ?1 AND outgoing = 0 AND mime = ?3 AND played_at IS NULL",
+            params![message, now_ms(), TALK_VOICE_MIME],
+        )?;
+        Ok(())
+    }
+
+    /// Deletes the content of talks' voice messages played 15 minutes ago or more, keeping the
+    /// messages as expired; true if any went.
+    pub fn expire_voice(&self) -> Result<bool, DeviceError> {
+        self.expire_voice_at(now_ms())
+    }
+
+    pub(crate) fn expire_voice_at(&self, now: i64) -> Result<bool, DeviceError> {
+        let due: Vec<MessageRow> = {
+            let mut statement = self.db.prepare(
+                "SELECT id FROM messages
+                 WHERE outgoing = 0 AND mime = ?1 AND expired = 0 AND played_at <= ?2",
+            )?;
+            statement
+                .query_map(params![TALK_VOICE_MIME, now - PLAYED_KEEP_MS], |row| row.get(0))?
+                .collect::<Result<_, _>>()?
+        };
+        for message in &due {
+            self.files.delete(*message)?;
+            self.db
+                .execute("UPDATE messages SET expired = 1, stored = 0 WHERE id = ?1", [message])?;
+        }
+        Ok(!due.is_empty())
     }
 
     /// The contact whose talks play now, if any: the one whose conversation is on screen while its

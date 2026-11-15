@@ -8,6 +8,7 @@ import com.plyg.airchatplus.AppCore
 import com.plyg.airchatplus.core.CallEndReason
 import com.plyg.airchatplus.core.CallStep
 import com.plyg.airchatplus.core.CoreEvent
+import com.plyg.airchatplus.core.talkVoiceMime
 import com.plyg.airchatplus.mailbox.Relays
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
@@ -145,7 +146,7 @@ class Talks(private val context: Context, private val core: AppCore, private val
         val ogg = OggOpus.mux(packets, VOICE_RATE)
         val name = "voice-" + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss")) + ".ogg"
         try {
-            core.device?.sendFile(core.transport, contact, ogg, VOICE_MIME, name)
+            core.device?.sendFile(core.transport, contact, ogg, talkVoiceMime(), name)
         } catch (_: Exception) {
             return
         } finally {
@@ -189,7 +190,7 @@ class Talks(private val context: Context, private val core: AppCore, private val
     }
 
     companion object {
-        /** A voice message is an Ogg Opus file (protocol §8.4, §17.3). */
+        /** A voice message is an Ogg Opus file (protocol §8.4); a talk's says so (§17.3). */
         const val VOICE_MIME = "audio/ogg"
         /** Shorter than half a second: a tap, not a message. */
         private const val MIN_PACKETS = 25

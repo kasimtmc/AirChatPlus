@@ -161,6 +161,8 @@ pub struct Message {
     pub file: Option<FileInfo>,
     /// A file not sent, or not received, within its window (§15.3).
     pub failed: bool,
+    /// A talk's voice message whose content went, 15 minutes after it was first played (§17.3).
+    pub expired: bool,
 }
 
 /// What a file message says of its file.
@@ -495,7 +497,8 @@ impl Device {
     /// A conversation, in the order this device stored it.
     pub fn messages(&self, contact: ContactId) -> Result<Vec<Message>, DeviceError> {
         let mut statement = self.db.prepare(
-            "SELECT id, outgoing, text, sent_at, stored_at, delivered, failed, file_size, file_name, mime, stored
+            "SELECT id, outgoing, text, sent_at, stored_at, delivered, failed, file_size, file_name, mime, stored,
+                    expired
              FROM messages WHERE contact = ?1 ORDER BY id",
         )?;
         Ok(statement
@@ -519,6 +522,7 @@ impl Device {
                         }),
                         None => None,
                     },
+                    expired: row.get(11)?,
                 })
             })?
             .collect::<Result<_, _>>()?)

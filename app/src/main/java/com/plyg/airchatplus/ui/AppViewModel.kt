@@ -264,7 +264,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         stopVoice()
         if (wasPlaying == message) return
         viewModelScope.launch {
-            val bytes = withContext(Dispatchers.IO) { runCatching { core.device?.readFile(message) }.getOrNull() } ?: return@launch
+            val bytes = withContext(Dispatchers.IO) {
+                runCatching { core.device?.readFile(message) }.getOrNull()?.also {
+                    // A talk's that came goes a quarter of an hour from now (protocol §17.3).
+                    runCatching { core.device?.voicePlayed(message) }
+                }
+            } ?: return@launch
             val media = MediaPlayer()
             player = media
             _playing.value = message

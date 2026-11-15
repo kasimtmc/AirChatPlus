@@ -695,6 +695,36 @@ mod tests {
     }
 
     #[test]
+    fn a_talks_voice_message_goes_a_quarter_hour_after_it_was_first_played() {
+        let server = Server::new();
+        let ((_a, mut ayla), (_b, mut berk), to_berk, to_ayla) = pair(&server);
+        let ogg = vec![0x4f; 3000];
+        let talk = ayla
+            .send_file(&server, to_berk, &ogg, crate::talks::TALK_VOICE_MIME, "voice.ogg")
+            .unwrap();
+        // An ordinary audio file, for comparison: it stays.
+        ayla.send_file(&server, to_berk, &ogg, "audio/ogg", "song.ogg").unwrap();
+        ayla.transfer_files(&server).unwrap();
+        connect(&server, &mut berk);
+        berk.transfer_files(&server).unwrap();
+        let received = berk.messages(to_ayla).unwrap();
+        let (voice, song) = (received[0].id, received[1].id);
+        let now = now_ms();
+        assert!(!berk.expire_voice_at(now + 3_600_000).unwrap(), "not played yet: kept");
+        berk.voice_played(voice).unwrap();
+        berk.voice_played(song).unwrap();
+        ayla.voice_played(talk).unwrap();
+        assert!(!berk.expire_voice_at(now_ms() + 14 * 60_000).unwrap());
+        assert!(berk.expire_voice_at(now_ms() + 15 * 60_000).unwrap());
+        let after = berk.messages(to_ayla).unwrap();
+        assert!(after[0].expired && berk.read_file(voice).is_err());
+        assert!(!after[1].expired && berk.read_file(song).is_ok());
+        // The talker keeps its own copy.
+        assert!(!ayla.expire_voice_at(now_ms() + 3_600_000).unwrap());
+        assert!(ayla.read_file(talk).is_ok());
+    }
+
+    #[test]
     fn a_group_file_is_uploaded_once_and_taken_by_every_member() {
         let server = Server::new();
         let ([(_a, mut ayla), (_b, mut berk), (_c, mut cem)], [g_a, g_b, g_c], _) = group_of_three(&server);

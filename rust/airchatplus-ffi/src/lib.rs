@@ -586,6 +586,8 @@ pub struct MessageRecord {
     pub file: Option<FileRecord>,
     /// A file not across within its three hours.
     pub failed: bool,
+    /// A talk's voice message whose content went, 15 minutes after it was first played.
+    pub expired: bool,
 }
 
 #[derive(uniffi::Record)]
@@ -667,6 +669,12 @@ pub struct NewDevice {
     pub device: Arc<CoreDevice>,
     /// To be kept by the platform, wrapped by its secure hardware.
     pub pin_record: Vec<u8>,
+}
+
+/// The type of a talk's voice message (protocol §17.3).
+#[uniffi::export]
+pub fn talk_voice_mime() -> String {
+    talks::TALK_VOICE_MIME.into()
 }
 
 #[uniffi::export]
@@ -1149,8 +1157,19 @@ impl CoreDevice {
                     stored: f.stored,
                 }),
                 failed: m.failed,
+                expired: m.expired,
             })
             .collect())
+    }
+
+    /// The user played a voice message; a talk's that came goes 15 minutes from the first time.
+    pub fn voice_played(&self, message: i64) -> Result<(), CoreError> {
+        Ok(self.lock().voice_played(message)?)
+    }
+
+    /// Deletes talks' voice messages played 15 minutes ago; true if any went. Every minute or so.
+    pub fn expire_voice(&self) -> Result<bool, CoreError> {
+        Ok(self.lock().expire_voice()?)
     }
 }
 

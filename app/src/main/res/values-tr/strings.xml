@@ -143,4 +143,5 @@
     <string name="talk_from">Başlangıç</string>
     <string name="talk_to">Bitiş</string>
     <string name="ok">Tamam</string>
+    <string name="voice_expired">Süresi doldu</string>
 </resources>
