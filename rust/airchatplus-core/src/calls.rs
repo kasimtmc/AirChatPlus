@@ -695,6 +695,10 @@ mod tests {
         assert!(berk.call_tick_at(now).events.contains(&Event::RelayWanted));
         // Said meanwhile: not heard later.
         assert!(ayla.call_audio(id, &[1; 80]).send.is_empty());
+        // Half a minute away: past the media logic's own grace (20 s), the call is still on.
+        for device in [&mut ayla, &mut berk] {
+            assert!(calls(&device.call_tick_at(now + 30_000).events).is_empty());
+        }
         let mut room = Room::open(&mut ayla, &mut berk);
         let step = ayla.call_audio(id, &[0x5a; 80]);
         room.sent_by_a(step, &mut ayla, &mut berk);
